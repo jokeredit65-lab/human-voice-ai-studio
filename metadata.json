@@ -1,0 +1,6 @@
+{
+  "name": "HUMAN VOICE AI STUDIO",
+  "description": "Production AI Text-to-Speech and Multi-Character Voice Studio supporting Hindi, Hinglish, and English neural voices, delivery controls, audio waveform editing, and MP3/WAV export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
