@@ -116,6 +116,10 @@ export const AudioHistoryView: React.FC<AudioHistoryViewProps> = ({
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                       <span>{entry.result.mode === 'multi' ? 'Multi-Character Story' : 'Single Voice'}</span>
                       <span aria-hidden="true">·</span>
+                      <span className="text-indigo-300 font-medium">
+                        {entry.result.providerLabel || entry.result.providerId}
+                      </span>
+                      <span aria-hidden="true">·</span>
                       <span>{entry.result.voiceSummary}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono-num">{formatDuration(entry.result.durationSec)}</span>

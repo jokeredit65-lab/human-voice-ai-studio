@@ -1,4 +1,6 @@
 import type {
+  AnalyzeStoryRequest,
+  AnalyzeStoryResponse,
   AudioExportFormat,
   DetectedPhraseSegment,
   GeneratedAudioResult,
@@ -10,7 +12,9 @@ import type {
   TTSCompareRequest,
   TTSCompareResultItem,
   TTSGenerateRequest,
+  TTSJobStatus,
   TTSPreviewRequest,
+  UsageDashboardResponse,
   VoiceInfo,
 } from '../shared/types.ts';
 
@@ -30,10 +34,32 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return res.json() as Promise<HealthResponse>;
 }
 
+export async function fetchUsageDashboard(): Promise<UsageDashboardResponse> {
+  const res = await fetch('/api/usage');
+  if (!res.ok) throw new Error(await parseErrorResponse(res));
+  return res.json() as Promise<UsageDashboardResponse>;
+}
+
 export async function fetchProviders(): Promise<{ providers: ProviderCapabilities[] }> {
   const res = await fetch('/api/providers');
   if (!res.ok) throw new Error(await parseErrorResponse(res));
   return res.json() as Promise<{ providers: ProviderCapabilities[] }>;
+}
+
+export async function fetchPermanentVoices(): Promise<{
+  count: number;
+  maleCount: number;
+  femaleCount: number;
+  voices: VoiceInfo[];
+}> {
+  const res = await fetch('/api/voices/permanent');
+  if (!res.ok) throw new Error(await parseErrorResponse(res));
+  return res.json() as Promise<{
+    count: number;
+    maleCount: number;
+    femaleCount: number;
+    voices: VoiceInfo[];
+  }>;
 }
 
 export async function fetchVoices(params?: {
@@ -85,6 +111,16 @@ export async function analyzeTTS(payload: TTSAnalyzeRequest): Promise<{
   }>;
 }
 
+export async function analyzeStoryAI(payload: AnalyzeStoryRequest): Promise<AnalyzeStoryResponse> {
+  const res = await fetch('/api/tts/analyze-story', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorResponse(res));
+  return res.json() as Promise<AnalyzeStoryResponse>;
+}
+
 export async function compareVoicesTTS(payload: TTSCompareRequest): Promise<{
   comparisons: TTSCompareResultItem[];
 }> {
@@ -117,6 +153,43 @@ export async function generateTTS(payload: TTSGenerateRequest): Promise<Generate
   return res.json() as Promise<GeneratedAudioResult>;
 }
 
+async function pollTTSJob(
+  jobId: string,
+  onProgress?: (job: TTSJobStatus) => void
+): Promise<GeneratedAudioResult> {
+  while (true) {
+    const res = await fetch(`/api/tts/jobs/${encodeURIComponent(jobId)}`);
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res));
+    }
+    const job = (await res.json()) as TTSJobStatus;
+    onProgress?.(job);
+
+    if (job.status === 'completed' && job.result) {
+      return job.result;
+    }
+    if (job.status === 'failed') {
+      throw new Error(job.error || 'Voice generation failed.');
+    }
+    await new Promise((r) => setTimeout(r, 380));
+  }
+}
+
+export async function generateTTSWithProgress(
+  payload: TTSGenerateRequest,
+  onProgress?: (job: TTSJobStatus) => void
+): Promise<GeneratedAudioResult> {
+  const res = await fetch('/api/tts/generate-job', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorResponse(res));
+  const data = (await res.json()) as { jobId: string; job: TTSJobStatus };
+  onProgress?.(data.job);
+  return pollTTSJob(data.jobId, onProgress);
+}
+
 export async function generateMultiVoiceStory(
   payload: MultiVoiceGenerateRequest
 ): Promise<GeneratedAudioResult> {
@@ -127,6 +200,21 @@ export async function generateMultiVoiceStory(
   });
   if (!res.ok) throw new Error(await parseErrorResponse(res));
   return res.json() as Promise<GeneratedAudioResult>;
+}
+
+export async function generateMultiVoiceStoryWithProgress(
+  payload: MultiVoiceGenerateRequest,
+  onProgress?: (job: TTSJobStatus) => void
+): Promise<GeneratedAudioResult> {
+  const res = await fetch('/api/tts/multi-job', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseErrorResponse(res));
+  const data = (await res.json()) as { jobId: string; job: TTSJobStatus };
+  onProgress?.(data.job);
+  return pollTTSJob(data.jobId, onProgress);
 }
 
 export async function renderProjectAudio(

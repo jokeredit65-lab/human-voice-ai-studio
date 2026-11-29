@@ -1,4 +1,11 @@
-export type ProviderId = 'gemini-tts' | 'edge-tts';
+export type ConcreteProviderId =
+  | 'cartesia-sonic'
+  | 'maya2-native'
+  | 'mithi-flash'
+  | 'gemini-tts'
+  | 'edge-tts';
+
+export type ProviderId = 'smart-auto' | ConcreteProviderId;
 
 export type LanguagePreference = string; // 'auto' | 'multilingual' | 'hi-IN' | 'bn-IN' | 'bn-BD' | 'en-US' | 'ur-PK' | etc.
 
@@ -20,11 +27,24 @@ export interface ProviderModelInfo {
   supportsPitch: boolean;
 }
 
+export interface ProviderQuotaInfo {
+  limitLabel: string;
+  usedThisWindow: number;
+  windowLimit: number | null;
+  remainingEstimate: number | null;
+  unit: 'credits' | 'requests' | 'unlimited';
+  exhausted: boolean;
+  resetNote: string;
+  allowPaidOverage: boolean;
+  liveBalanceSource?: 'api' | 'local-ledger' | 'self-hosted';
+}
+
 export interface ProviderCapabilities {
   id: ProviderId;
   name: string;
   shortName: string;
-  tier: 'primary' | 'free-fallback';
+  tier: 'primary' | 'optional' | 'free-fallback' | 'self-hosted' | 'smart-router';
+  priorityRank: number;
   description: string;
   requiresApiKey: boolean;
   envVarName?: string;
@@ -38,7 +58,11 @@ export interface ProviderCapabilities {
   supportsVolume: boolean;
   models: ProviderModelInfo[];
   voiceCount: number;
+  distinctNativeVoices?: number;
+  voiceLimitNote?: string;
+  hardwareRequirementNote?: string;
   quotaNote?: string;
+  freeQuota?: ProviderQuotaInfo;
   usage?: {
     requestsCount: number;
     charactersCount: number;
@@ -136,6 +160,21 @@ export interface SentenceOverride {
   voiceId?: string;
 }
 
+export type AudioQualityPreset = 'standard' | 'high';
+
+export interface StudioSettings {
+  defaultLanguage: LanguagePreference;
+  defaultSpeed: number;
+  defaultPitchHz: number;
+  defaultPresetId: string;
+  defaultNaturalness: NaturalnessMode;
+  breathingPauses: boolean;
+  defaultAudioQuality: AudioQualityPreset;
+  defaultExportFormat: AudioExportFormat;
+  defaultFilePrefix: string;
+  defaultPauseMs: number;
+}
+
 export interface TTSGenerateRequest {
   text: string;
   voiceId: string;
@@ -148,6 +187,7 @@ export interface TTSGenerateRequest {
   pronunciationRules?: PronunciationRule[];
   manualSegments?: DetectedPhraseSegment[];
   title?: string;
+  audioQuality?: AudioQualityPreset;
 }
 
 export interface TTSPreviewRequest {
@@ -225,6 +265,36 @@ export interface MultiVoiceGenerateRequest {
   segments: DialogueSegment[];
   globalPauseMs: number;
   pronunciationRules?: PronunciationRule[];
+  audioQuality?: AudioQualityPreset;
+}
+
+export interface AnalyzeStoryRequest {
+  story: string;
+  instructions?: string;
+  preferredProvider?: ProviderId;
+  defaultPauseMs?: number;
+}
+
+export interface AnalyzeStoryResponse {
+  title: string;
+  summary: string;
+  analysisMethod: 'gemini-ai' | 'heuristic-fallback';
+  warning?: string;
+  characters: StoryCharacter[];
+  segments: DialogueSegment[];
+}
+
+export interface TTSJobStatus {
+  id: string;
+  mode: 'single' | 'multi';
+  status: 'queued' | 'running' | 'merging' | 'completed' | 'failed';
+  progressPct: number;
+  completedChunks: number;
+  totalChunks: number;
+  stageLabel: string;
+  result?: GeneratedAudioResult;
+  error?: string;
+  updatedAt: string;
 }
 
 export interface SegmentTimestamp {
@@ -243,6 +313,10 @@ export interface GeneratedAudioResult {
   mode: 'single' | 'multi' | 'preview';
   voiceSummary: string;
   providerId: ProviderId | string;
+  providerLabel?: string;
+  requestedProviderId?: ProviderId | string;
+  fallbackUsed?: boolean;
+  fallbackReason?: string;
   modelId?: string;
   detectedLanguage: string;
   durationSec: number;
@@ -257,6 +331,55 @@ export interface GeneratedAudioResult {
   warning?: string;
 }
 
+export interface HardwareDiagnostics {
+  platform: string;
+  arch: string;
+  cpuCount: number;
+  totalRamGb: number;
+  freeRamGb: number;
+  gpuDetected: boolean;
+  gpuName?: string;
+  pythonVersion?: string;
+  torchInstalled: boolean;
+  mithiWeightsPresent: boolean;
+  maya2EndpointConfigured: boolean;
+  mithiEndpointConfigured: boolean;
+  canRunMaya2Locally: boolean;
+  canRunMithiLocally: boolean;
+  androidCompatibilityNote: string;
+  recommendationNote: string;
+}
+
+export interface UsageDashboardResponse {
+  smartPriorityOrder: ConcreteProviderId[];
+  activeSmartEngine: ConcreteProviderId;
+  activeSmartReason: string;
+  providers: ProviderCapabilities[];
+  hardware: HardwareDiagnostics;
+  cartesia: {
+    configured: boolean;
+    monthKey: string;
+    monthlyFreeLimit: number;
+    creditsUsedThisMonth: number;
+    remainingCredits: number | null;
+    liveBalanceCredits: number | null;
+    allowPaidOverage: boolean;
+    exhausted: boolean;
+    lastError?: string;
+  };
+  gemini: {
+    configured: boolean;
+    dayKey: string;
+    dailyFreeRpdLimit: number;
+    requestsToday: number;
+    charactersToday: number;
+    remainingRequestsEstimate: number | null;
+    allowPaidOverage: boolean;
+    exhausted: boolean;
+    lastError?: string;
+  };
+}
+
 export interface HealthResponse {
   status: 'ok' | 'degraded';
   ffmpegAvailable: boolean;
@@ -264,4 +387,8 @@ export interface HealthResponse {
   activeCachedAudioCount: number;
   maxScriptChars: number;
   maxCharactersPerStory: number;
+  hardware?: HardwareDiagnostics;
+  smartRoutingOrder?: ConcreteProviderId[];
 }
+
+

@@ -20,7 +20,9 @@ import {
   SAMPLE_MULTI_SCRIPT,
   getDeliveryPresetById,
 } from '../shared/presets.ts';
+import { PERMANENT_VOICE_PROFILES } from '../shared/permanentVoices.ts';
 import type {
+  AudioQualityPreset,
   CharacterLanguage,
   DialogueSegment,
   GeneratedAudioResult,
@@ -31,12 +33,19 @@ import type {
   VoiceInfo,
 } from '../shared/types.ts';
 import {
+  analyzeStoryAI,
   fetchAudioBlob,
-  generateMultiVoiceStory,
+  generateMultiVoiceStoryWithProgress,
   previewTTS,
   renderProjectAudio,
 } from '../utils/api.ts';
 import { AudioStudioPlayer } from './AudioStudioPlayer.tsx';
+
+const SAMPLE_PROSE_STORY = `शाम को जब बारिश रुकी, तो अनन्या ने खिड़की से बाहर देखा और मुस्कराकर कहा, "माँ, आज मौसम कितना सुहावना हो गया है! चलो छत पर चाय पीते हैं।"
+
+माँ रसोई से गरमा-गरम चाय के कप लेकर आईं और बोलीं, "हाँ बेटा, बहुत दिनों बाद ऐसी ठंडी हवा चली है।"
+
+तभी दरवाज़े पर दस्तक हुई। आरव अंदर आते हुए उत्साह से बोला, "अरे वाह! लगता है मैं बिल्कुल सही समय पर आया हूँ। আজ তো গল্পের আসর জমবে!"`;
 
 interface MultiVoiceStudioViewProps {
   providers: ProviderCapabilities[];
@@ -52,6 +61,7 @@ interface MultiVoiceStudioViewProps {
   setStoryTitle: (v: string) => void;
   globalPauseMs: number;
   setGlobalPauseMs: (v: number) => void;
+  audioQuality: AudioQualityPreset;
   pronunciationRules: PronunciationRule[];
   activeAudio: GeneratedAudioResult | null;
   activeBlob?: Blob;
@@ -122,6 +132,7 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
   setStoryTitle,
   globalPauseMs,
   setGlobalPauseMs,
+  audioQuality,
   pronunciationRules,
   activeAudio,
   activeBlob,
@@ -129,9 +140,15 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
   setCustomFileName,
   onAudioGenerated,
 }) => {
+  const [storyInstructions, setStoryInstructions] = useState('');
+  const [aiCastProvider, setAiCastProvider] = useState<ProviderId>('smart-auto');
+  const [isAnalyzingAI, setIsAnalyzingAI] = useState(false);
+  const [aiSummaryBanner, setAiSummaryBanner] = useState<string | null>(null);
+
   const [isGenerating, setIsGenerating] = useState(false);
   const [isReRendering, setIsReRendering] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
+  const [progressStage, setProgressStage] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [previewingId, setPreviewingId] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -203,8 +220,14 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
         if (patch.providerId) {
           const cap = providerMap.get(patch.providerId);
           next.modelId = cap?.models?.[0]?.id;
+          const fallbackPool =
+            charVoices.length > 0
+              ? charVoices
+              : patch.providerId === 'smart-auto' || patch.providerId === 'edge-tts'
+              ? PERMANENT_VOICE_PROFILES
+              : [];
           const firstMatch =
-            charVoices.find((v) => v.gender === next.gender) ?? charVoices[0];
+            fallbackPool.find((v) => v.gender === next.gender) ?? fallbackPool[0];
           next.voiceId = firstMatch?.id ?? (patch.providerId === 'gemini-tts' ? 'Kore' : 'hi-IN-MadhurNeural');
         } else if ((patch.language || patch.gender) && charVoices.length > 0 && !patch.voiceId) {
           const matching =
@@ -358,6 +381,44 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
     }
   };
 
+  const handleAnalyzeStoryAI = async () => {
+    if (!rawScript.trim()) {
+      setErrorMsg('Paste or write a story first so the AI Voice Director can detect characters and lines.');
+      return;
+    }
+    setIsAnalyzingAI(true);
+    setErrorMsg(null);
+    setAiSummaryBanner(null);
+
+    try {
+      const res = await analyzeStoryAI({
+        story: rawScript,
+        instructions: storyInstructions.trim() || undefined,
+        preferredProvider: aiCastProvider,
+        defaultPauseMs: globalPauseMs,
+      });
+
+      if (!voicesByProvider[aiCastProvider]) {
+        onLoadProviderVoices(aiCastProvider);
+      }
+
+      setCharacters(res.characters);
+      setSegments(res.segments);
+      if (res.title) {
+        setStoryTitle(res.title);
+      }
+      setAiSummaryBanner(
+        `${res.analysisMethod === 'gemini-ai' ? 'AI Director' : 'Script Parser'}: ${res.summary}${
+          res.warning ? ` (${res.warning})` : ''
+        }`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to analyze story.');
+    } finally {
+      setIsAnalyzingAI(false);
+    }
+  };
+
   const handleGenerateStory = async (reuseCached = false) => {
     const activeSegs = segments.filter((s) => s.text.trim().length > 0);
     if (activeSegs.length === 0) {
@@ -368,14 +429,13 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
     setErrorMsg(null);
     if (reuseCached) {
       setIsReRendering(true);
+      setProgressStage('Re-merging dialogue segments with updated order & pauses...');
+      setProgressPct(25);
     } else {
       setIsGenerating(true);
+      setProgressStage(`Starting synthesis across ${activeSegs.length} dialogue lines...`);
+      setProgressPct(4);
     }
-    setProgressPct(10);
-
-    const timer = window.setInterval(() => {
-      setProgressPct((p) => (p < 90 ? p + 4 : p));
-    }, 500);
 
     try {
       const payload = {
@@ -384,11 +444,19 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
         segments: activeSegs,
         globalPauseMs,
         pronunciationRules,
+        audioQuality,
       };
 
       const result = reuseCached
         ? await renderProjectAudio(payload)
-        : await generateMultiVoiceStory(payload);
+        : await generateMultiVoiceStoryWithProgress(payload, (job) => {
+            setProgressPct(job.progressPct);
+            setProgressStage(
+              job.totalChunks > 1 && job.status === 'running'
+                ? `${job.stageLabel} (${job.completedChunks}/${job.totalChunks} lines)`
+                : job.stageLabel
+            );
+          });
 
       if (result.segmentTimestamps) {
         const tsMap = new Map(result.segmentTimestamps.map((t) => [t.segmentId, t]));
@@ -402,21 +470,23 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
         );
       }
 
-      setProgressPct(96);
+      setProgressPct(97);
+      setProgressStage('Finalizing master story audio...');
       const blob = await fetchAudioBlob(result.audioUrl);
-      const cleanName = (storyTitle.trim() || 'multi-voice-story')
-        .replace(/[^a-zA-Z0-9_\-\u0900-\u097F\u0980-\u09FF\s]+/g, '')
-        .trim()
-        .replace(/\s+/g, '-') || 'multi-voice-story';
+      const cleanName =
+        (storyTitle.trim() || 'multi-voice-story')
+          .replace(/[^a-zA-Z0-9_\-\u0900-\u097F\u0980-\u09FF\s]+/g, '')
+          .trim()
+          .replace(/\s+/g, '-') || 'multi-voice-story';
 
       setProgressPct(100);
       onAudioGenerated(result, blob, cleanName);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to generate multi-voice story.');
     } finally {
-      window.clearInterval(timer);
       setIsGenerating(false);
       setIsReRendering(false);
+      setProgressStage('');
       setTimeout(() => setProgressPct(0), 400);
     }
   };
@@ -425,25 +495,45 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-white font-display">Multi-Character Voice Studio</h1>
+          <h1 className="text-xl sm:text-2xl font-bold text-white font-display">
+            Multi-Character Story Studio
+          </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Cast up to 10 characters on Google Gemini Neural TTS or Edge Free Fallback. Synthesize dialogue segments sequentially and merge cleanly via FFmpeg.
+            Paste any story — AI detects speakers, infers gender &amp; emotions, assigns consistent voices, and merges full story audio.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setRawScript(SAMPLE_MULTI_SCRIPT);
-            const parsed = parseScriptIntoSuggestions(SAMPLE_MULTI_SCRIPT, characters, globalPauseMs);
-            setSegments(parsed);
-            setErrorMsg(null);
-          }}
-          className="inline-flex items-center gap-2 rounded-xl border border-violet-500/40 bg-violet-600/15 px-3.5 py-2.5 text-xs font-semibold text-violet-200 hover:bg-violet-600/25 min-h-[44px] self-start sm:self-auto cursor-pointer"
-        >
-          <Layers className="w-3.5 h-3.5" />
-          <span>Load Hindi + Bengali + English Story</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setRawScript(SAMPLE_PROSE_STORY);
+              setStoryTitle('Monsoon Evening Tea');
+              setStoryInstructions('Warm Hindi family drama with calm narrator and expressive dialogue');
+              setAiSummaryBanner(null);
+              setErrorMsg(null);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-600/15 px-3.5 py-2.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-600/25 min-h-[44px] cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Load Prose Story Sample</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setRawScript(SAMPLE_MULTI_SCRIPT);
+              const parsed = parseScriptIntoSuggestions(SAMPLE_MULTI_SCRIPT, characters, globalPauseMs);
+              setSegments(parsed);
+              setAiSummaryBanner(null);
+              setErrorMsg(null);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/40 bg-violet-600/15 px-3.5 py-2.5 text-xs font-semibold text-violet-200 hover:bg-violet-600/25 min-h-[44px] cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Load [SPEAKER] Script</span>
+          </button>
+        </div>
       </div>
 
       {errorMsg && (
@@ -453,6 +543,84 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
         </div>
       )}
 
+      {aiSummaryBanner && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-indigo-500/35 bg-indigo-950/35 px-4 py-3 text-xs sm:text-sm text-indigo-100">
+          <Sparkles className="w-4 h-4 text-violet-400 shrink-0 mt-0.5" />
+          <span>{aiSummaryBanner}</span>
+        </div>
+      )}
+
+      {/* 0. AI Story Director (Raw Story + Instructions -> Auto-Cast & Dialogue Breakdown) */}
+      <section className="rounded-2xl border border-indigo-500/30 bg-[#111524] p-4 sm:p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h2 className="text-base sm:text-lg font-semibold text-white font-display">
+              AI Story Director (Auto Character &amp; Voice Assignment)
+            </h2>
+            <p className="text-xs text-slate-400">
+              Write or paste ordinary story prose or tagged lines. AI detects every character, infers gender and emotions, and keeps every word intact.
+            </p>
+          </div>
+          <select
+            value={aiCastProvider}
+            onChange={(e) => setAiCastProvider(e.target.value as ProviderId)}
+            aria-label="Preferred voice pool for AI auto-casting"
+            className="rounded-xl border border-slate-800 bg-[#0B0E18] px-3 py-2 text-xs font-medium text-indigo-200 min-h-[40px]"
+          >
+            <option value="smart-auto">Smart Free Auto (10 Permanent Voices)</option>
+            <option value="edge-tts">Edge Neural (10 Permanent Voices)</option>
+            <option value="maya2-native">Maya 2 Native (20 Built-In Voices)</option>
+            <option value="mithi-flash">Mithi v2 Flash (10 Indic Voices)</option>
+            <option value="gemini-tts">Gemini Neural Voices (5 Voices)</option>
+          </select>
+        </div>
+
+        <textarea
+          rows={6}
+          value={rawScript}
+          onChange={(e) => setRawScript(e.target.value)}
+          placeholder="Paste any Hindi, Bengali, Hinglish, or English story here — with or without speaker labels..."
+          className="w-full rounded-xl border border-slate-800 bg-[#0B0E18] p-3.5 text-sm text-slate-100 leading-relaxed focus:border-indigo-500 focus:outline-none resize-y"
+        />
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+          <div className="lg:col-span-6 space-y-1">
+            <label htmlFor="ai-story-instructions" className="block text-xs text-slate-400">
+              Overall Story Tone &amp; Direction Instructions (optional)
+            </label>
+            <input
+              id="ai-story-instructions"
+              type="text"
+              value={storyInstructions}
+              onChange={(e) => setStoryInstructions(e.target.value)}
+              placeholder="e.g. Emotional storytelling, slow dramatic narrator, cheerful young friend..."
+              className="w-full rounded-xl border border-slate-800 bg-[#0B0E18] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none min-h-[44px]"
+            />
+          </div>
+
+          <div className="lg:col-span-6 flex flex-col sm:flex-row gap-2.5">
+            <button
+              type="button"
+              onClick={() => void handleAnalyzeStoryAI()}
+              disabled={isAnalyzingAI || !rawScript.trim()}
+              className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2.5 text-xs sm:text-sm font-semibold text-white hover:from-indigo-500 hover:to-violet-500 disabled:opacity-55 min-h-[46px] cursor-pointer"
+            >
+              <Sparkles className={`w-4 h-4 ${isAnalyzingAI ? 'animate-spin' : ''}`} />
+              <span>{isAnalyzingAI ? 'Analyzing Story & Casting...' : 'Analyze Story & Auto-Cast AI'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDetectAndParse}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-xs font-semibold text-slate-200 hover:border-indigo-500/50 min-h-[46px] cursor-pointer"
+            >
+              <Wand2 className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Parse [TAG] Lines</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
       {/* 1. Character Cast Management (Up to 10 characters) */}
       <section className="rounded-2xl border border-slate-800/80 bg-[#111524] p-4 sm:p-6 space-y-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -461,7 +629,7 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
               Character Cast ({characters.length} / 10)
             </h2>
             <p className="text-xs text-slate-400">
-              Manually assign speakers, delivery style presets, and speed for each character.
+              Review AI-assigned voices or customize each speaker&apos;s voice identity, emotion style, speed, and pitch.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -478,7 +646,7 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
               onClick={() => handleApplyPresetCast('edge-tts')}
               className="inline-flex items-center justify-center rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-slate-500 min-h-[44px] cursor-pointer"
             >
-              Use Edge Free Cast
+              Use Permanent Cast
             </button>
             <button
               type="button"
@@ -495,10 +663,16 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
           {characters.map((char) => {
             const charProvCap = providerMap.get(char.providerId);
-            const charProvVoices = voicesByProvider[char.providerId] ?? [];
+            const loadedVoices = voicesByProvider[char.providerId] ?? [];
+            const charProvVoices =
+              loadedVoices.length > 0
+                ? loadedVoices
+                : char.providerId === 'edge-tts' || char.providerId === 'smart-auto'
+                ? PERMANENT_VOICE_PROFILES
+                : [];
             const localeMatches = charProvVoices.filter((v) => v.locale === char.language);
             const voiceOptions =
-              char.providerId === 'edge-tts' && localeMatches.length > 0
+              (char.providerId === 'edge-tts' || char.providerId === 'smart-auto') && localeMatches.length > 0
                 ? localeMatches
                 : charProvVoices;
 
@@ -659,7 +833,9 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
                   </select>
                 </div>
 
-                {char.providerId === 'gemini-tts' && (
+                {(char.providerId === 'gemini-tts' ||
+                  char.providerId === 'smart-auto' ||
+                  char.providerId === 'maya2-native') && (
                   <input
                     type="text"
                     value={char.stylePrompt ?? ''}
@@ -1014,9 +1190,10 @@ export const MultiVoiceStudioView: React.FC<MultiVoiceStudioViewProps> = ({
             <div className="space-y-1.5 pt-2">
               <div className="flex items-center justify-between text-xs text-indigo-300">
                 <span>
-                  {isReRendering
-                    ? 'Re-merging dialogue segments with updated order & silence gaps...'
-                    : 'Synthesizing multi-provider dialogue clips sequentially and leveling audio...'}
+                  {progressStage ||
+                    (isReRendering
+                      ? 'Re-merging dialogue segments with updated order & silence gaps...'
+                      : 'Synthesizing dialogue clips and mastering story audio...')}
                 </span>
                 <span className="font-mono-num">{progressPct}%</span>
               </div>

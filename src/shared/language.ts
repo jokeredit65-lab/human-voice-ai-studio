@@ -4,6 +4,10 @@ import type {
   MultilingualVoiceMap,
   PronunciationRule,
 } from './types.ts';
+import {
+  prepareTextForNaturalSpeech,
+  splitParagraphIntoCleanSentences,
+} from './speechFlow.ts';
 
 const DEVANAGARI_RE = /[\u0900-\u0963\u0966-\u097F]/g;
 const BENGALI_RE = /[\u0980-\u09FF]/g;
@@ -455,24 +459,16 @@ export function resolveVoiceForLanguagePreference(
 }
 
 export function splitTextIntoSentences(text: string): string[] {
-  const normalized = text.replace(/\r\n/g, '\n').trim();
+  const normalized = prepareTextForNaturalSpeech(text);
   if (!normalized) return [];
 
   const sentences: string[] = [];
-  const paragraphs = normalized.split(/\n+/);
+  const paragraphs = normalized.split(/\n{2,}/);
 
   for (const para of paragraphs) {
     const trimmedPara = para.trim();
     if (!trimmedPara) continue;
-    const parts = trimmedPara.match(/[^.!?।॥؟。！？]+(?:[.!?।॥؟。！？]+["'”’)\]]*|$)/g);
-    if (parts) {
-      for (const p of parts) {
-        const clean = p.trim();
-        if (clean) sentences.push(clean);
-      }
-    } else {
-      sentences.push(trimmedPara);
-    }
+    sentences.push(...splitParagraphIntoCleanSentences(trimmedPara));
   }
   return sentences;
 }
@@ -555,27 +551,40 @@ function splitIntraSentenceUniversal(sentence: string): Array<{
     }
   }
 
-  return groups
-    .map((g) => {
-      const clean = g.text.trim();
-      const det = detectTextLanguage(clean);
-      return {
-        text: clean,
-        detectedLocale: det.detectedLocale,
-        languageName: getLanguageDisplayName(det.detectedLocale),
-        confidence: det.confidence,
-        method: det.method,
-      };
-    })
-    .filter((g) => g.text.length > 0);
+  const filtered = groups
+    .map((g) => ({
+      raw: g.text.trim(),
+      bucket: g.bucket,
+    }))
+    .filter((g) => g.raw.length > 0);
+
+  // Merge punctuation-only runs back into the previous run so no orphan symbol is ever synthesized
+  const mergedRuns: Array<{ raw: string; bucket: ScriptBucket }> = [];
+  for (const g of filtered) {
+    if (mergedRuns.length > 0 && /^[\s.,!?;:।॥؟"'”’)\]\-—–…]+$/.test(g.raw)) {
+      mergedRuns[mergedRuns.length - 1].raw = `${mergedRuns[mergedRuns.length - 1].raw}${g.raw}`;
+    } else {
+      mergedRuns.push(g);
+    }
+  }
+
+  return mergedRuns.map((g) => {
+    const det = detectTextLanguage(g.raw);
+    return {
+      text: g.raw,
+      detectedLocale: det.detectedLocale,
+      languageName: getLanguageDisplayName(det.detectedLocale),
+      confidence: det.confidence,
+      method: det.method,
+    };
+  });
 }
 
 /**
  * Universal segmenter for natural rhythm & multilingual code-switching:
  * - Preserves paragraphs, full stops, and original spelling/colloquial words
- * - Splits intra-sentence script transitions (e.g. Hindi <-> Bengali <-> English)
- * - Uses short 45ms micro-pauses inside code-switched sentences for smooth human flow
- * - Uses breathing pauses on long comma clauses when breathingPauses=true
+ * - Splits intra-sentence script transitions (e.g. Hindi <-> Bengali <-> English) when multilingualSplit=true
+ * - Keeps complete sentences intact (never chops mid-sentence at commas) so neural prosody flows naturally
  */
 export function buildUniversalDetectedSegments(
   rawText: string,
@@ -586,23 +595,20 @@ export function buildUniversalDetectedSegments(
     forcedLocale?: string;
   }
 ): DetectedPhraseSegment[] {
-  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  const normalized = prepareTextForNaturalSpeech(rawText);
   if (!normalized) return [];
 
   const paragraphs = normalized.split(/\n{2,}/);
   const results: DetectedPhraseSegment[] = [];
   const paragraphPauseMs = Math.max(options.sentencePauseMs + 320, 620);
-  const commaPauseMs = options.breathingPauses
-    ? Math.max(110, Math.min(200, Math.round(options.sentencePauseMs * 0.45)))
-    : 0;
 
   let indexCounter = 0;
 
   for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
-    const para = paragraphs[pIdx].replace(/\n+/g, ' ').trim();
+    const para = paragraphs[pIdx].trim();
     if (!para) continue;
 
-    const sentences = para.match(/[^.!?।॥؟。！？]+(?:[.!?।॥؟。！？]+["'”’)\]]*|$)/g) ?? [para];
+    const sentences = splitParagraphIntoCleanSentences(para);
     const isLastPara = pIdx === paragraphs.length - 1;
 
     for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
@@ -627,7 +633,7 @@ export function buildUniversalDetectedSegments(
             languageName: run.languageName,
             confidence: run.confidence,
             method: run.method,
-            pauseAfterMs: isLastRun ? endPause : 45,
+            pauseAfterMs: isLastRun ? endPause : 35,
             isParagraphEnd: isLastRun && isLastSentenceInPara && !isLastPara,
           });
         }
@@ -641,40 +647,16 @@ export function buildUniversalDetectedSegments(
             }
           : detectTextLanguage(sentence);
 
-        if (options.breathingPauses && sentence.length > 80 && /[,;—–،]/.test(sentence)) {
-          const clauses = sentence.match(/[^,;—–،]+(?:[,;—–،]+|$)/g) ?? [sentence];
-          let buffered = '';
-          for (let cIdx = 0; cIdx < clauses.length; cIdx++) {
-            const c = clauses[cIdx].trim();
-            if (!c) continue;
-            buffered = buffered ? `${buffered} ${c}` : c;
-            const isLastClause = cIdx === clauses.length - 1;
-            if (buffered.length >= 48 || isLastClause) {
-              results.push({
-                index: indexCounter++,
-                text: buffered,
-                detectedLocale: det.detectedLocale,
-                languageName: getLanguageDisplayName(det.detectedLocale),
-                confidence: det.confidence,
-                method: det.method,
-                pauseAfterMs: isLastClause ? endPause : commaPauseMs,
-                isParagraphEnd: isLastClause && isLastSentenceInPara && !isLastPara,
-              });
-              buffered = '';
-            }
-          }
-        } else {
-          results.push({
-            index: indexCounter++,
-            text: sentence,
-            detectedLocale: det.detectedLocale,
-            languageName: getLanguageDisplayName(det.detectedLocale),
-            confidence: det.confidence,
-            method: det.method,
-            pauseAfterMs: endPause,
-            isParagraphEnd: isLastSentenceInPara && !isLastPara,
-          });
-        }
+        results.push({
+          index: indexCounter++,
+          text: sentence,
+          detectedLocale: det.detectedLocale,
+          languageName: getLanguageDisplayName(det.detectedLocale),
+          confidence: det.confidence,
+          method: det.method,
+          pauseAfterMs: endPause,
+          isParagraphEnd: isLastSentenceInPara && !isLastPara,
+        });
       }
     }
   }

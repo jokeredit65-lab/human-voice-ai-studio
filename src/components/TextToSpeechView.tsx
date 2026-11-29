@@ -23,8 +23,10 @@ import {
   detectTextLanguage,
   splitTextIntoSentences,
 } from '../shared/language.ts';
+import { PERMANENT_VOICE_PROFILES } from '../shared/permanentVoices.ts';
 import { DELIVERY_PRESETS, getDeliveryPresetById } from '../shared/presets.ts';
 import type {
+  AudioQualityPreset,
   DetectedPhraseSegment,
   GeneratedAudioResult,
   LanguagePreference,
@@ -37,7 +39,7 @@ import type {
   SentenceOverride,
   VoiceInfo,
 } from '../shared/types.ts';
-import { analyzeTTS, fetchAudioBlob, generateTTS, previewTTS } from '../utils/api.ts';
+import { analyzeTTS, fetchAudioBlob, generateTTSWithProgress, previewTTS } from '../utils/api.ts';
 import { speakWithBrowserFallback } from '../utils/audioStorage.ts';
 import { AudioStudioPlayer } from './AudioStudioPlayer.tsx';
 
@@ -59,9 +61,12 @@ interface TextToSpeechViewProps {
   setLanguagePref: (v: LanguagePreference) => void;
   prosody: ProsodySettings;
   setProsody: React.Dispatch<React.SetStateAction<ProsodySettings>>;
+  audioQuality: AudioQualityPreset;
+  defaultFilePrefix: string;
   pronunciationRules: PronunciationRule[];
   onOpenPronunciationLab: () => void;
   onOpenSettings: () => void;
+  onOpenProviders?: () => void;
   activeAudio: GeneratedAudioResult | null;
   activeBlob?: Blob;
   customFileName: string;
@@ -105,18 +110,11 @@ const TEST_QUICK_PHRASES = [
   },
 ];
 
-const EDGE_QUICK_FAVORITES = [
-  { id: 'hi-IN-MadhurNeural', label: 'Madhur', meta: 'Hindi · Male' },
-  { id: 'hi-IN-SwaraNeural', label: 'Swara', meta: 'Hindi · Female' },
-  { id: 'bn-IN-TanishaaNeural', label: 'Tanishaa', meta: 'Bengali IN · Female' },
-  { id: 'bn-IN-BashkarNeural', label: 'Bashkar', meta: 'Bengali IN · Male' },
-  { id: 'bn-BD-NabanitaNeural', label: 'Nabanita', meta: 'Bengali BD · Female' },
-  { id: 'bn-BD-PradeepNeural', label: 'Pradeep', meta: 'Bengali BD · Male' },
-  { id: 'en-IN-PrabhatNeural', label: 'Prabhat', meta: 'Hinglish · Male' },
-  { id: 'en-IN-NeerjaExpressiveNeural', label: 'Neerja Expressive', meta: 'Hinglish · Female' },
-  { id: 'en-US-AndrewMultilingualNeural', label: 'Andrew Multi', meta: 'English · Male' },
-  { id: 'en-US-AvaMultilingualNeural', label: 'Ava Multi', meta: 'English · Female' },
-];
+const EDGE_QUICK_FAVORITES = PERMANENT_VOICE_PROFILES.map((v) => ({
+  id: v.id,
+  label: v.name,
+  meta: `${v.accentLabel || v.languageGroup} · ${v.gender}`,
+}));
 
 export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
   providers,
@@ -136,9 +134,12 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
   setLanguagePref,
   prosody,
   setProsody,
+  audioQuality,
+  defaultFilePrefix,
   pronunciationRules,
   onOpenPronunciationLab,
   onOpenSettings,
+  onOpenProviders,
   activeAudio,
   activeBlob,
   customFileName,
@@ -216,12 +217,10 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
     return null;
   }, [activeModel, activeProvider, scriptText, languagePref]);
 
-  const availableVoiceIds = useMemo(() => new Set(voices.map((v) => v.id)), [voices]);
   const visibleEdgeFavorites = useMemo(() => {
-    if (selectedProviderId !== 'edge-tts') return [];
-    if (voices.length === 0) return EDGE_QUICK_FAVORITES;
-    return EDGE_QUICK_FAVORITES.filter((f) => availableVoiceIds.has(f.id));
-  }, [selectedProviderId, voices.length, availableVoiceIds]);
+    if (selectedProviderId !== 'edge-tts' && selectedProviderId !== 'smart-auto') return [];
+    return EDGE_QUICK_FAVORITES;
+  }, [selectedProviderId]);
 
   const filteredVoices = useMemo(() => {
     return voices.filter((v) => {
@@ -265,7 +264,7 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
   const englishVoices = useMemo(() => voices.filter((v) => v.locale.startsWith('en-')), [voices]);
 
   const showMultilingualMixer =
-    selectedProviderId === 'edge-tts' &&
+    (selectedProviderId === 'edge-tts' || selectedProviderId === 'smart-auto') &&
     (languagePref === 'multilingual' || (languagePref === 'auto' && detectedLang.isMultilingual));
 
   const activePreset = getDeliveryPresetById(prosody.presetId);
@@ -325,15 +324,7 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
   };
 
   const handlePreviewVoice = async (snippetOverride?: string, voiceOverride?: string) => {
-    const chosenVoice = voiceOverride || selectedVoiceId;
-    if (!chosenVoice) {
-      setErrorMsg(
-        activeProvider && !activeProvider.configured
-          ? `${activeProvider.name} is currently unavailable. Switch to Edge Neural TTS (Free Fallback) to preview.`
-          : 'Select a voice before previewing.'
-      );
-      return;
-    }
+    const chosenVoice = voiceOverride || selectedVoiceId || 'hi-IN-MadhurNeural';
 
     if (!snippetOverride?.trim() && selectedVoiceObj?.previewUrl && !scriptText.trim()) {
       const el = new Audio(selectedVoiceObj.previewUrl);
@@ -427,31 +418,18 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
       setErrorMsg('Please enter or import script text before generating voice audio.');
       return;
     }
-    if (trimmed.length > 15000) {
-      setErrorMsg('Script exceeds the 15,000 character limit. Please shorten or split your script.');
+    if (trimmed.length > 50000) {
+      setErrorMsg('Script exceeds the 50,000 character limit. Please shorten or split your script.');
       return;
     }
-    if (activeProvider && !activeProvider.configured) {
-      setErrorMsg(
-        `${activeProvider.name} is unavailable in this server runtime. Select Edge Neural TTS (Free Fallback) or inspect Studio Diagnostics.`
-      );
-      return;
-    }
-    if (!selectedVoiceId) {
-      setErrorMsg('Please choose a voice.');
-      return;
-    }
+    const effectiveVoice = selectedVoiceId || 'hi-IN-MadhurNeural';
 
     setErrorMsg(null);
     setIsGenerating(true);
-    setGenProgressPct(15);
+    setGenProgressPct(4);
     setGenStageLabel(
-      `Synthesizing via ${activeProvider?.shortName ?? selectedProviderId}${activeModel ? ` (${activeModel.id})` : ''} & leveling audio...`
+      `Starting ${activeProvider?.shortName ?? selectedProviderId}${activeModel ? ` (${activeModel.id})` : ''} synthesis...`
     );
-
-    const progressTimer = window.setInterval(() => {
-      setGenProgressPct((prev) => (prev < 88 ? prev + Math.max(2, Math.round((88 - prev) / 6)) : prev));
-    }, 450);
 
     try {
       const overrideList = Object.values(sentenceOverrides).filter(
@@ -463,37 +441,47 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
           o.voiceId !== undefined
       );
 
-      const result = await generateTTS({
-        title: scriptTitle.trim() || `${detectedLang.label} Narration`,
-        text: scriptText,
-        voiceId: selectedVoiceId,
-        providerId: selectedProviderId,
-        modelId: activeModel?.id,
-        languagePreference: languagePref,
-        prosody: {
-          ...prosody,
+      const result = await generateTTSWithProgress(
+        {
+          title: scriptTitle.trim() || `${detectedLang.label} Narration`,
+          text: scriptText,
+          voiceId: effectiveVoice,
+          providerId: selectedProviderId,
           modelId: activeModel?.id,
+          languagePreference: languagePref,
+          prosody: {
+            ...prosody,
+            modelId: activeModel?.id,
+          },
+          multilingualVoices: showMultilingualMixer ? multilingualMap : undefined,
+          sentenceOverrides: overrideList.length > 0 ? overrideList : undefined,
+          pronunciationRules,
+          manualSegments: detectedSegments ?? undefined,
+          audioQuality,
         },
-        multilingualVoices: showMultilingualMixer ? multilingualMap : undefined,
-        sentenceOverrides: overrideList.length > 0 ? overrideList : undefined,
-        pronunciationRules,
-        manualSegments: detectedSegments ?? undefined,
-      });
+        (job) => {
+          setGenProgressPct(job.progressPct);
+          setGenStageLabel(
+            job.totalChunks > 1 && job.status === 'running'
+              ? `${job.stageLabel} (${job.completedChunks}/${job.totalChunks} chunks)`
+              : job.stageLabel
+          );
+        }
+      );
 
-      setGenProgressPct(95);
+      setGenProgressPct(97);
       setGenStageLabel('Caching leveled studio audio...');
       const blob = await fetchAudioBlob(result.audioUrl);
-      const defaultFileName = (scriptTitle.trim() || `${detectedLang.label}-${selectedProviderId}`)
+      const rawPrefix = (scriptTitle.trim() || `${defaultFilePrefix}-${detectedLang.label}`)
         .replace(/[^a-zA-Z0-9_\-\u0900-\u097F\u0980-\u09FF\s]+/g, '')
         .trim()
-        .replace(/\s+/g, '-') || 'voiceover';
+        .replace(/\s+/g, '-');
 
       setGenProgressPct(100);
-      onAudioGenerated(result, blob, defaultFileName);
+      onAudioGenerated(result, blob, rawPrefix || defaultFilePrefix || 'voiceover');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to generate audio.');
     } finally {
-      window.clearInterval(progressTimer);
       setIsGenerating(false);
       setGenStageLabel('');
       setTimeout(() => setGenProgressPct(0), 400);
@@ -506,25 +494,34 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-white font-display">Text to Speech Studio</h1>
           <p className="mt-1 text-sm text-slate-400">
-            Generate natural Hindi, Bengali &amp; English speech with Google Gemini Neural TTS (no paid keys required) or Edge Free Fallback.
+            Natural Hindi, Bengali &amp; English speech — Primary Gemini Free Tier, Optional Cartesia/Maya 2/Mithi (when configured), and Edge Free Fallback.
           </p>
         </div>
+        {onOpenProviders && (
+          <button
+            type="button"
+            onClick={onOpenProviders}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-600/15 px-3.5 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-600/25 min-h-[40px] self-start sm:self-auto cursor-pointer"
+          >
+            <span>Usage &amp; Quotas</span>
+          </button>
+        )}
       </div>
 
-      {/* Zero-Budget Provider Selector Strip */}
+      {/* Multi-Engine Smart Router Strip */}
       <section className="rounded-2xl border border-slate-800/80 bg-[#111524] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            TTS Engine Provider
+            TTS Engine Provider (Smart Free Priority)
           </span>
           {activeProvider?.usage && (
             <span className="text-xs font-mono-num text-indigo-300">
-              Session Usage: {activeProvider.usage.requestsCount} req · {activeProvider.usage.charactersCount.toLocaleString()} chars
+              Usage: {activeProvider.usage.requestsCount} req · {activeProvider.usage.charactersCount.toLocaleString()} chars
             </span>
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
           {providers.map((prov) => {
             const selected = prov.id === selectedProviderId;
             return (
@@ -535,26 +532,36 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
                   setErrorMsg(null);
                   onSelectProvider(prov.id);
                 }}
-                className={`rounded-xl border p-3.5 text-left transition-colors min-h-[68px] cursor-pointer ${
+                className={`rounded-xl border p-3 text-left transition-colors min-h-[64px] cursor-pointer ${
                   selected
                     ? 'border-indigo-500 bg-indigo-600/20 text-white'
                     : 'border-slate-800 bg-[#0B0E18] text-slate-300 hover:border-slate-700'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold truncate">{prov.name}</span>
+                  <span className="text-xs sm:text-sm font-semibold truncate">{prov.shortName}</span>
                   <span
-                    className={`text-xs font-medium shrink-0 ${
+                    className={`text-[11px] font-medium shrink-0 ${
                       prov.configured && prov.available ? 'text-emerald-400' : 'text-amber-300'
                     }`}
                   >
-                    {prov.configured && prov.available ? `Ready · ${prov.voiceCount} voices` : 'Unavailable'}
+                    {prov.configured && prov.available
+                      ? `Ready · ${prov.voiceCount}`
+                      : prov.configured
+                      ? 'Quota / Offline'
+                      : 'Not Configured'}
                   </span>
                 </div>
-                <div className="text-xs text-slate-400 truncate mt-1">
-                  {prov.tier === 'primary'
-                    ? 'Managed Server Credentials · RPM / RPD limits apply'
-                    : 'Free Internet Fallback · No credentials needed'}
+                <div className="text-[11px] text-slate-400 truncate mt-1">
+                  {prov.tier === 'smart-router'
+                    ? 'Primary Gemini + Auto Free Fallback'
+                    : prov.tier === 'optional'
+                    ? 'Optional · Needs Valid API Key'
+                    : prov.tier === 'self-hosted'
+                    ? 'Optional · Needs Server URL'
+                    : prov.tier === 'primary'
+                    ? 'Primary · Free Quota Guarded'
+                    : 'Always-Ready Free Fallback'}
                 </div>
               </button>
             );
@@ -564,26 +571,42 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
         {activeProvider?.quotaNote && (
           <p className="text-[11px] text-slate-400 leading-relaxed">{activeProvider.quotaNote}</p>
         )}
+        {activeProvider?.voiceLimitNote && (
+          <p className="text-[11px] text-indigo-300 leading-relaxed">{activeProvider.voiceLimitNote}</p>
+        )}
 
-        {/* Unavailable Engine Notice */}
+        {/* Standby / Fallback Info Banner */}
         {activeProvider && !activeProvider.available && (
           <div className="rounded-xl border border-amber-500/35 bg-amber-950/30 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-100">
             <div className="flex items-start gap-2.5">
               <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <div>
-                <span className="font-semibold">{activeProvider.name} is currently unavailable. </span>
+                <span className="font-semibold">
+                  {activeProvider.name} {!activeProvider.configured ? 'is not configured.' : 'is on standby.'}{' '}
+                </span>
                 <span className="text-amber-200/85">
-                  {activeProvider.error || 'Switch to Edge Neural TTS (Free Fallback) to synthesize audio right away.'}
+                  {activeProvider.error || 'Generating will automatically route through Primary Gemini / Edge Free Fallback without paid charges.'}
                 </span>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="shrink-0 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 min-h-[38px] cursor-pointer"
-            >
-              Diagnostics
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenProviders && (
+                <button
+                  type="button"
+                  onClick={onOpenProviders}
+                  className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 min-h-[38px] cursor-pointer"
+                >
+                  Usage &amp; Host Check
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-indigo-500/50 min-h-[38px] cursor-pointer"
+              >
+                Settings
+              </button>
+            </div>
           </div>
         )}
       </section>
@@ -696,7 +719,7 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
             {/* Live Script Metrics & Language Mode */}
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between text-xs text-slate-400 pt-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono-num text-slate-300">{charCount.toLocaleString()} / 15,000 chars</span>
+                <span className="font-mono-num text-slate-300">{charCount.toLocaleString()} / 50,000 chars</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono-num">{wordCount.toLocaleString()} words</span>
                 <span aria-hidden="true">·</span>
@@ -1298,9 +1321,13 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
               <div className="mt-2 flex items-start gap-2 rounded-xl border border-slate-800 bg-[#0B0E18] p-3 text-xs text-slate-300 leading-relaxed">
                 <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
                 <span>
-                  {selectedProviderId === 'gemini-tts'
-                    ? 'Delivery styles set real Gemini speechMetadata.style direction prompts. Speaking Speed uses pitch-preserving FFmpeg processing.'
-                    : 'Edge Neural ReadAloud voices apply natural pauses and SSML rate, pitch, and volume prosody.'}
+                  {selectedProviderId === 'smart-auto'
+                    ? 'Smart Free Router applies natural style cues, breathing pauses, and automatic fallback across Cartesia, Maya 2, Mithi, Gemini, and Edge.'
+                    : selectedProviderId === 'gemini-tts' || selectedProviderId === 'maya2-native'
+                    ? 'Delivery styles send natural style/emotion prompts to the neural engine alongside pitch-preserving speed calibration.'
+                    : selectedProviderId === 'cartesia-sonic'
+                    ? 'Cartesia Sonic 3.6 applies native emotion/speed controls within your free monthly credits.'
+                    : 'Edge Neural & Mithi Flash apply natural sentence rhythm, breathing pauses, and studio audio mastering.'}
                 </span>
               </div>
             </div>
@@ -1334,11 +1361,14 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
               <p className="text-xs text-indigo-300">{activePreset.approximationNote}</p>
             </div>
 
-            {/* Gemini TTS Real Style Prompt */}
-            {selectedProviderId === 'gemini-tts' && (
+            {/* Style Prompt (Smart Auto / Gemini / Maya 2 / Cartesia) */}
+            {(selectedProviderId === 'smart-auto' ||
+              selectedProviderId === 'gemini-tts' ||
+              selectedProviderId === 'maya2-native' ||
+              selectedProviderId === 'cartesia-sonic') && (
               <div className="space-y-2 pt-2 border-t border-slate-800/80">
                 <label htmlFor="gemini-style-prompt" className="block text-xs font-medium text-slate-300">
-                  Gemini Style &amp; Acting Direction (speechMetadata.style)
+                  Expressive Style &amp; Acting Direction
                 </label>
                 <textarea
                   id="gemini-style-prompt"
@@ -1351,8 +1381,8 @@ export const TextToSpeechView: React.FC<TextToSpeechViewProps> = ({
               </div>
             )}
 
-            {/* Edge TTS Naturalness & Breathing Pauses */}
-            {selectedProviderId === 'edge-tts' && (
+            {/* Naturalness & Breathing Pauses */}
+            {(selectedProviderId === 'edge-tts' || selectedProviderId === 'smart-auto') && (
               <div className="space-y-3 pt-2 border-t border-slate-800/80">
                 <div>
                   <span className="block text-xs font-medium text-slate-400 mb-1.5">

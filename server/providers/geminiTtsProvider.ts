@@ -1,5 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
 import { getDeliveryPresetById } from '../../src/shared/presets.ts';
+import {
+  buildGeminiSpeechStylePrompt,
+  prepareTextForNaturalSpeech,
+} from '../../src/shared/speechFlow.ts';
 import type {
   ProviderCapabilities,
   ProviderModelInfo,
@@ -10,6 +14,13 @@ import type {
   ProviderSynthesisResult,
   TTSProvider,
 } from './types.ts';
+import {
+  canUseGeminiForRequest,
+  getGeminiUsageSnapshot,
+  isNonPlaceholderCredential,
+  markGeminiExhausted,
+  recordGeminiRequestUsage,
+} from '../services/usageManager.ts';
 
 export const GEMINI_TTS_MODELS: ProviderModelInfo[] = [
   {
@@ -139,7 +150,8 @@ function syncDayWindow(): void {
 }
 
 function getApiKey(): string {
-  return process.env.GEMINI_API_KEY?.trim() || '';
+  const raw = process.env.GEMINI_API_KEY;
+  return isNonPlaceholderCredential(raw) ? raw!.trim() : '';
 }
 
 function createClient(apiKey: string): GoogleGenAI {
@@ -160,8 +172,9 @@ function formatGeminiError(err: unknown, modelId: string): Error {
 
   if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
     const quotaMsg =
-      `Gemini free-tier quota or rate limit reached (${modelId}). Wait ~30–60 seconds before retrying, or switch temporarily to Edge Neural TTS (Free Fallback).`;
+      `Gemini free-tier quota or rate limit reached (${modelId}). Automatically switching or falling back to a free/local engine is recommended; paid usage is never activated automatically.`;
     lastQuotaError = quotaMsg;
+    markGeminiExhausted(quotaMsg);
     return new Error(quotaMsg);
   }
   if (lower.includes('403') || lower.includes('permission_denied') || lower.includes('api_key_invalid')) {
@@ -206,16 +219,20 @@ export class GeminiTTSProvider implements TTSProvider {
   async getCapabilities(): Promise<ProviderCapabilities> {
     syncDayWindow();
     const configured = this.isConfigured();
+    const snap = getGeminiUsageSnapshot();
+    const available = configured && !snap.exhausted;
+
     return {
       id: this.id,
       name: this.name,
       shortName: 'Gemini TTS',
       tier: 'primary',
+      priorityRank: 1,
       description: this.description,
       requiresApiKey: true,
       envVarName: 'GEMINI_API_KEY',
       configured,
-      available: configured,
+      available,
       requiresInternet: true,
       isFree: true,
       supportsStylePrompt: true,
@@ -224,92 +241,137 @@ export class GeminiTTSProvider implements TTSProvider {
       supportsVolume: true, // Studio FFmpeg gain
       models: GEMINI_TTS_MODELS,
       voiceCount: configured ? GEMINI_PREBUILT_VOICES.length : 0,
-      quotaNote:
-        'Uses Google AI Studio server credentials. Subject to Google free-tier requests-per-minute (RPM) and daily (RPD) limits — not unlimited.',
+      distinctNativeVoices: GEMINI_PREBUILT_VOICES.length,
+      voiceLimitNote:
+        'Gemini TTS offers 5 distinct native voices (Kore, Zephyr, Puck, Charon, Fenrir). For 10+ distinct voices, combine with Edge Permanent Voices, Mithi v2 Flash, or Maya 2 Native.',
+      hardwareRequirementNote: 'Runs in Google Cloud via server-side GEMINI_API_KEY (0 local GPU/RAM required).',
+      quotaNote: configured
+        ? snap.exhausted
+          ? `Free daily quota cap reached (${snap.requestsToday}/${snap.dailyFreeRpdLimit} requests today). Paid billing is not auto-activated.`
+          : `${snap.remainingRequestsEstimate ?? 0}/${snap.dailyFreeRpdLimit} free-tier requests remaining today (preview tier enforces ~3-10 RPM & ~10-50 RPD).`
+        : 'Uses Google AI Studio server credentials. Subject to strict free-tier RPM/RPD limits — never unlimited.',
+      freeQuota: {
+        limitLabel: `${snap.dailyFreeRpdLimit} free requests / day (safety cap)`,
+        usedThisWindow: snap.requestsToday,
+        windowLimit: snap.dailyFreeRpdLimit,
+        remainingEstimate: snap.remainingRequestsEstimate,
+        unit: 'requests',
+        exhausted: snap.exhausted,
+        resetNote: `Resets daily (UTC ${snap.dayKey})`,
+        allowPaidOverage: snap.allowPaidOverage,
+        liveBalanceSource: 'local-ledger',
+      },
       usage: configured
         ? {
-            requestsCount: sessionRequestsToday,
-            charactersCount: sessionCharactersToday,
-            tierLabel: 'AI Studio Managed Tier (RPM / RPD limits apply)',
-            lastQuotaError,
+            requestsCount: Math.max(sessionRequestsToday, snap.requestsToday),
+            charactersCount: Math.max(sessionCharactersToday, snap.charactersToday),
+            tierLabel: snap.allowPaidOverage
+              ? 'Gemini API (Paid Quota Permitted)'
+              : 'Gemini Free Tier Guard (RPM/RPD Safe)',
+            lastQuotaError: snap.lastError || lastQuotaError,
           }
         : undefined,
-      error: configured
-        ? undefined
-        : 'Server Gemini credentials not injected in this environment. Edge Neural TTS (Free Fallback) remains ready.',
+      error: !configured
+        ? 'GEMINI_API_KEY is not configured. Using Edge Neural TTS (Free Fallback) automatically with zero paid charges.'
+        : snap.exhausted
+        ? snap.lastError || 'Gemini daily free request limit reached.'
+        : undefined,
     };
   }
 
   async synthesizeChunk(options: ProviderSynthesisOptions): Promise<ProviderSynthesisResult> {
     syncDayWindow();
     const apiKey = this.assertKey();
-    const cleanText = options.text.trim();
+    const gate = canUseGeminiForRequest();
+    if (!gate.allowed) {
+      throw new Error(gate.reason || 'Gemini TTS daily free quota limit reached.');
+    }
+    const cleanText = prepareTextForNaturalSpeech(options.text);
     if (!cleanText) {
       throw new Error('Cannot synthesize empty text chunk.');
     }
 
     const modelId = options.modelId || options.prosody.modelId || 'gemini-3.8-flash-lite-tts';
     const preset = getDeliveryPresetById(options.prosody.presetId);
-    const styleDirection = (options.prosody.stylePrompt || preset.geminiStylePrompt || '').trim();
+    const rawStyle = (options.prosody.stylePrompt || preset.geminiStylePrompt || '').trim();
+    const styleDirection = buildGeminiSpeechStylePrompt({
+      baseStyle: rawStyle,
+      languageCode: options.languageCode,
+    });
 
     const validVoice = GEMINI_PREBUILT_VOICES.some((v) => v.id === options.voiceId)
       ? options.voiceId
       : 'Kore';
 
     const ai = createClient(apiKey);
+    const maxAttempts = 3;
+    let lastErr: unknown;
 
-    try {
-      const response = await ai.models.generateContent({
-        model: modelId,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: cleanText,
-                ...(styleDirection
-                  ? {
-                      speechMetadata: {
-                        style: styleDirection,
-                      },
-                    }
-                  : {}),
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model: modelId,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: cleanText,
+                  speechMetadata: {
+                    style: styleDirection,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: validVoice },
               },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: validVoice },
             },
           },
-        },
-      });
+        });
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        throw new Error(`Gemini TTS (${modelId}) returned no audio data.`);
+        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (!base64Audio) {
+          throw new Error(`Gemini TTS (${modelId}) returned no audio data.`);
+        }
+
+        const wavBuffer = Buffer.from(base64Audio, 'base64');
+        if (wavBuffer.length === 0) {
+          throw new Error(`Gemini TTS (${modelId}) produced an empty audio buffer.`);
+        }
+
+        sessionRequestsToday += 1;
+        sessionCharactersToday += cleanText.length;
+        lastQuotaError = undefined;
+        recordGeminiRequestUsage(cleanText.length);
+
+        return {
+          buffer: wavBuffer,
+          format: 'wav',
+          modelId,
+        };
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        const isAuthOrMissingModel =
+          msg.includes('403') ||
+          msg.includes('permission_denied') ||
+          msg.includes('api_key_invalid') ||
+          msg.includes('404') ||
+          msg.includes('not_found');
+        if (isAuthOrMissingModel || attempt >= maxAttempts) {
+          break;
+        }
+        const backoffMs = msg.includes('429') ? 1800 * attempt : 650 * attempt;
+        await new Promise((r) => setTimeout(r, backoffMs));
       }
-
-      const wavBuffer = Buffer.from(base64Audio, 'base64');
-      if (wavBuffer.length === 0) {
-        throw new Error(`Gemini TTS (${modelId}) produced an empty audio buffer.`);
-      }
-
-      sessionRequestsToday += 1;
-      sessionCharactersToday += cleanText.length;
-      lastQuotaError = undefined;
-
-      return {
-        buffer: wavBuffer,
-        format: 'wav',
-        modelId,
-      };
-    } catch (err) {
-      throw formatGeminiError(err, modelId);
     }
+
+    throw formatGeminiError(lastErr, modelId);
   }
 }
 

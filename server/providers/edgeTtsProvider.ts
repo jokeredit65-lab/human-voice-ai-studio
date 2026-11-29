@@ -1,6 +1,15 @@
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import type { Voice } from 'msedge-tts';
+import {
+  PERMANENT_VOICE_PROFILES,
+  ensurePermanentVoicesIncluded,
+} from '../../src/shared/permanentVoices.ts';
 import { getDeliveryPresetById } from '../../src/shared/presets.ts';
+import {
+  guardChunkBoundaryNoOverlap,
+  prepareTextForNaturalSpeech,
+  splitParagraphIntoCleanSentences,
+} from '../../src/shared/speechFlow.ts';
 import type {
   ProsodySettings,
   ProviderCapabilities,
@@ -13,6 +22,10 @@ import type {
   TextChunk,
   TTSProvider,
 } from './types.ts';
+import {
+  getLocalProviderUsageSnapshot,
+  recordLocalProviderUsage,
+} from '../services/usageManager.ts';
 
 const EDGE_MODELS: ProviderModelInfo[] = [
   {
@@ -124,10 +137,10 @@ export function computeEffectiveProsody(prosody: ProsodySettings): {
     prosody.naturalness === 'expressive' ? 1 : 0;
 
   const baseRatePct = Math.round((prosody.rate - 1.0) * 100);
-  const totalRatePct = clamp(baseRatePct + preset.rateDeltaPct + naturalnessRateOffset, -45, 75);
+  const totalRatePct = clamp(baseRatePct + preset.rateDeltaPct + naturalnessRateOffset, -32, 48);
   const rateStr = `${totalRatePct >= 0 ? '+' : ''}${totalRatePct}%`;
 
-  const totalPitchHz = clamp(Math.round(prosody.pitchHz + preset.pitchDeltaHz + naturalnessPitchOffset), -40, 40);
+  const totalPitchHz = clamp(Math.round(prosody.pitchHz + preset.pitchDeltaHz + naturalnessPitchOffset), -25, 25);
   const pitchStr = `${totalPitchHz >= 0 ? '+' : ''}${totalPitchHz}Hz`;
 
   const baseVolumeDelta = Math.round(prosody.volumePct - 100);
@@ -152,7 +165,7 @@ export function chunkTextPreservingStructure(
   sentencePauseMs: number,
   maxChars: number = MAX_CHUNK_CHARS
 ): TextChunk[] {
-  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  const normalized = prepareTextForNaturalSpeech(rawText);
   if (!normalized) return [];
 
   const paragraphs = normalized.split(/\n{2,}/);
@@ -160,11 +173,10 @@ export function chunkTextPreservingStructure(
   const paragraphPauseMs = Math.max(sentencePauseMs + 320, 620);
 
   for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
-    const para = paragraphs[pIdx].replace(/\n+/g, ' ').trim();
+    const para = paragraphs[pIdx].trim();
     if (!para) continue;
 
-    // Preserve punctuation at the end of every sentence (Latin + Devanagari/Bengali danda । ॥ + Arabic/CJK)
-    const sentences = para.match(/[^.!?।॥؟。！？]+(?:[.!?।॥؟。！？]+["'”’)\]]*|$)/g) ?? [para];
+    const sentences = splitParagraphIntoCleanSentences(para);
     let current = '';
 
     for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
@@ -176,20 +188,41 @@ export function chunkTextPreservingStructure(
           chunks.push({ text: current, pauseAfterMs: sentencePauseMs, isParagraphEnd: false });
           current = '';
         }
-        const words = sentence.split(/\s+/);
-        let wordBuf = '';
-        for (const w of words) {
-          if (wordBuf.length + w.length + 1 > maxChars) {
-            if (wordBuf) {
-              chunks.push({ text: wordBuf, pauseAfterMs: 140, isParagraphEnd: false });
+        // Prefer splitting overly long sentences at natural clause boundaries before word boundaries
+        const clauses = sentence.match(/[^,;—–،:]+(?:[,;—–،:]+|$)/g) ?? [sentence];
+        let clauseBuf = '';
+        for (const clause of clauses) {
+          const cleanClause = clause.trim();
+          if (!cleanClause) continue;
+          if (cleanClause.length > maxChars) {
+            if (clauseBuf) {
+              chunks.push({ text: clauseBuf, pauseAfterMs: 40, isParagraphEnd: false });
+              clauseBuf = '';
             }
-            wordBuf = w.length > maxChars ? w.slice(0, maxChars) : w;
+            const words = cleanClause.split(/\s+/);
+            let wordBuf = '';
+            for (const w of words) {
+              if (wordBuf.length + w.length + 1 > maxChars) {
+                if (wordBuf) {
+                  chunks.push({ text: wordBuf, pauseAfterMs: 0, isParagraphEnd: false });
+                }
+                wordBuf = w.length > maxChars ? w.slice(0, maxChars) : w;
+              } else {
+                wordBuf = wordBuf ? `${wordBuf} ${w}` : w;
+              }
+            }
+            if (wordBuf) clauseBuf = wordBuf;
+          } else if (clauseBuf.length + cleanClause.length + 1 > maxChars) {
+            if (clauseBuf) {
+              chunks.push({ text: clauseBuf, pauseAfterMs: 40, isParagraphEnd: false });
+            }
+            clauseBuf = cleanClause;
           } else {
-            wordBuf = wordBuf ? `${wordBuf} ${w}` : w;
+            clauseBuf = clauseBuf ? `${clauseBuf} ${cleanClause}` : cleanClause;
           }
         }
-        if (wordBuf) {
-          current = wordBuf;
+        if (clauseBuf) {
+          current = clauseBuf;
         }
         continue;
       }
@@ -216,13 +249,25 @@ export function chunkTextPreservingStructure(
     }
   }
 
-  return chunks;
+  const guarded: TextChunk[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const item = chunks[i];
+    if (i > 0) {
+      const safeText = guardChunkBoundaryNoOverlap(guarded[guarded.length - 1].text, item.text);
+      if (safeText) {
+        guarded.push({ ...item, text: safeText });
+      }
+    } else {
+      guarded.push(item);
+    }
+  }
+  return guarded;
 }
 
 function sanitizeAndEscapeForSSML(text: string): string {
-  // Strip control characters, preserve all Unicode (Hindi, Bengali, English) & punctuation,
-  // and XML-escape characters so Edge TTS SSML template never breaks on '&', '<', '>'.
-  const cleaned = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
+  // Normalize speech flow & preserve all Unicode (Hindi, Bengali, English) & punctuation,
+  // then XML-escape characters so Edge TTS SSML template never breaks on '&', '<', '>'.
+  const cleaned = prepareTextForNaturalSpeech(text);
   return cleaned
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -251,9 +296,9 @@ export class EdgeTTSProvider implements TTSProvider {
     const client = new MsEdgeTTS({ connectionTimeoutMs: 10000 });
     try {
       const rawVoices = await client.getVoices();
-      const normalized = rawVoices.map(normalizeVoice);
+      const normalized = ensurePermanentVoicesIncluded(rawVoices.map(normalizeVoice));
 
-      // Sort priority: Hindi -> Bengali IN/BD -> Hinglish -> English -> Urdu -> Arabic -> European -> East Asian -> Other
+      // Sort priority: Permanent 10 first (by Hindi -> Bengali IN/BD -> Hinglish -> English) -> Rest
       const rankGroup = (g: VoiceInfo['languageGroup']): number => {
         if (g === 'Hindi') return 0;
         if (g === 'Bengali (India)') return 1;
@@ -267,7 +312,11 @@ export class EdgeTTSProvider implements TTSProvider {
         return 9;
       };
 
+      const permanentIds = new Set(PERMANENT_VOICE_PROFILES.map((v) => v.id));
       normalized.sort((a, b) => {
+        const pa = permanentIds.has(a.id) ? 0 : 1;
+        const pb = permanentIds.has(b.id) ? 0 : 1;
+        if (pa !== pb) return pa - pb;
         const ra = rankGroup(a.languageGroup);
         const rb = rankGroup(b.languageGroup);
         if (ra !== rb) return ra - rb;
@@ -277,9 +326,9 @@ export class EdgeTTSProvider implements TTSProvider {
       this.cachedVoices = normalized;
       this.cacheTimestamp = now;
       return normalized;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`Unable to fetch neural voice catalog from Edge TTS (${msg}). Check internet connectivity.`);
+    } catch {
+      // Never lose the 10 permanent voices even if Microsoft catalog listing temporarily throttles
+      return PERMANENT_VOICE_PROFILES;
     } finally {
       client.close();
     }
@@ -331,6 +380,7 @@ export class EdgeTTSProvider implements TTSProvider {
           });
         });
 
+        recordLocalProviderUsage('edge-tts', safeXmlText.length);
         return {
           buffer,
           format: 'mp3',
@@ -347,6 +397,14 @@ export class EdgeTTSProvider implements TTSProvider {
       }
     }
 
+    // Automatic fallback if Microsoft Edge upstream rejects bn-BD-NabanitaNeural stream
+    if (options.voiceId === 'bn-BD-NabanitaNeural') {
+      return this.synthesizeChunk({
+        ...options,
+        voiceId: 'bn-IN-TanishaaNeural',
+      });
+    }
+
     throw new Error(
       `Edge Neural TTS synthesis failed for voice "${options.voiceId}": ${lastError?.message ?? 'Unknown service error'}. ` +
       `Verify your internet connection or use Browser Speech Preview as an offline fallback.`
@@ -354,6 +412,7 @@ export class EdgeTTSProvider implements TTSProvider {
   }
 
   async getCapabilities(): Promise<ProviderCapabilities> {
+    const localUsage = getLocalProviderUsageSnapshot();
     try {
       const voices = await this.listVoices();
       return {
@@ -361,6 +420,7 @@ export class EdgeTTSProvider implements TTSProvider {
         name: this.name,
         shortName: 'Edge (Free Fallback)',
         tier: 'free-fallback',
+        priorityRank: 5,
         description: this.description,
         requiresApiKey: false,
         configured: true,
@@ -373,7 +433,29 @@ export class EdgeTTSProvider implements TTSProvider {
         supportsVolume: true,
         models: EDGE_MODELS,
         voiceCount: voices.length,
-        quotaNote: 'Free internet-based ReadAloud service (no API key required). May throttle on very heavy bursts.',
+        distinctNativeVoices: voices.length,
+        voiceLimitNote:
+          'Always guarantees all 10 Permanent Studio Voices (5 Male, 5 Female) plus full multilingual neural catalog.',
+        hardwareRequirementNote:
+          'Cloud stream — 0 local GPU/RAM required; works smoothly on Android & Cloud Run.',
+        quotaNote:
+          'Free internet-based ReadAloud service (no API key or paid billing required).',
+        freeQuota: {
+          limitLabel: 'Free Cloud Fallback ($0/req)',
+          usedThisWindow: localUsage.edgeRequests,
+          windowLimit: null,
+          remainingEstimate: null,
+          unit: 'unlimited',
+          exhausted: false,
+          resetNote: 'Zero-cost fallback whenever cloud free quotas pause',
+          allowPaidOverage: false,
+          liveBalanceSource: 'local-ledger',
+        },
+        usage: {
+          requestsCount: localUsage.edgeRequests,
+          charactersCount: localUsage.edgeChars,
+          tierLabel: 'Free Neural Fallback',
+        },
       };
     } catch (err) {
       return {
@@ -381,6 +463,7 @@ export class EdgeTTSProvider implements TTSProvider {
         name: this.name,
         shortName: 'Edge (Free Fallback)',
         tier: 'free-fallback',
+        priorityRank: 5,
         description: this.description,
         requiresApiKey: false,
         configured: true,
@@ -393,6 +476,7 @@ export class EdgeTTSProvider implements TTSProvider {
         supportsVolume: true,
         models: EDGE_MODELS,
         voiceCount: 0,
+        distinctNativeVoices: 10,
         quotaNote: 'Free internet-based ReadAloud service (no API key required).',
         error: err instanceof Error ? err.message : 'Service unreachable',
       };

@@ -1,7 +1,7 @@
 import type {
+  ConcreteProviderId,
   ProsodySettings,
   ProviderCapabilities,
-  ProviderId,
   VoiceInfo,
 } from '../../src/shared/types.ts';
 
@@ -26,7 +26,7 @@ export interface TextChunk {
 }
 
 export interface TTSProvider {
-  readonly id: ProviderId;
+  readonly id: ConcreteProviderId;
   readonly name: string;
   readonly description: string;
   readonly maxChunkChars: number;

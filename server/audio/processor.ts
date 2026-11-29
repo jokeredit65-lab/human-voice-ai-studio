@@ -82,7 +82,11 @@ export async function cleanupExpiredAudio(): Promise<number> {
   return removed;
 }
 
-async function createSilenceMp3File(durationMs: number, targetPath: string): Promise<void> {
+async function createSilenceMp3File(
+  durationMs: number,
+  targetPath: string,
+  bitrate: '128k' | '192k' = '192k'
+): Promise<void> {
   const safeOut = assertSafePath(targetPath);
   const seconds = Math.max(0.05, Math.min(durationMs / 1000, 10)).toFixed(3);
   await execFileAsync(
@@ -93,7 +97,7 @@ async function createSilenceMp3File(durationMs: number, targetPath: string): Pro
       '-i', 'anullsrc=r=44100:cl=mono',
       '-t', seconds,
       '-c:a', 'libmp3lame',
-      '-b:a', '192k',
+      '-b:a', bitrate,
       '-ar', '44100',
       '-ac', '1',
       safeOut,
@@ -104,16 +108,17 @@ async function createSilenceMp3File(durationMs: number, targetPath: string): Pro
 
 /**
  * Normalizes a speech clip (MP3 or WAV) with gentle broadcast loudness leveling (loudnorm)
- * and uniform 44.1kHz mono 192kbps MP3 stream parameters so mixed providers and languages
+ * and uniform 44.1kHz mono MP3 stream parameters so mixed providers and languages
  * maintain consistent studio clarity and smooth transitions.
  */
 async function normalizeSpeechSegmentFile(
   inputPath: string,
   outputPath: string,
-  options?: { rate?: number; volumePct?: number }
+  options?: { rate?: number; volumePct?: number; bitrate?: '128k' | '192k' }
 ): Promise<void> {
   const safeIn = assertSafePath(inputPath);
   const safeOut = assertSafePath(outputPath);
+  const bitrate = options?.bitrate ?? '192k';
 
   const filters: string[] = [];
   const rate = options?.rate;
@@ -129,6 +134,8 @@ async function normalizeSpeechSegmentFile(
     filters.push(`volume=${gain.toFixed(2)}`);
   }
 
+  // Remove sub-audible DC offset / boundary thumps before loudness normalization
+  filters.push('highpass=f=40');
   filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
 
   await execFileAsync(
@@ -138,12 +145,12 @@ async function normalizeSpeechSegmentFile(
       '-i', safeIn,
       '-af', filters.join(','),
       '-c:a', 'libmp3lame',
-      '-b:a', '192k',
+      '-b:a', bitrate,
       '-ar', '44100',
       '-ac', '1',
       safeOut,
     ],
-    { timeout: 25000 }
+    { timeout: 45000 }
   );
 }
 
@@ -169,7 +176,7 @@ export async function analyzeAudioWaveform(
       '-ar', String(sampleRate),
       'pipe:1',
     ],
-    { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 30000 }
+    { encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, timeout: 60000 }
   );
 
   const pcmBuffer = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
@@ -216,10 +223,11 @@ export interface MergeSegmentInput {
 
 /**
  * Merges ordered MP3/WAV buffers with consistent volume leveling and genuine FFmpeg
- * silence segments into a single standards-compliant 44.1kHz mono 192kbps MP3 file.
+ * silence segments into a single standards-compliant 44.1kHz mono MP3 file.
  */
 export async function mergeAudioSegments(
-  segments: MergeSegmentInput[]
+  segments: MergeSegmentInput[],
+  options?: { audioQuality?: 'standard' | 'high' }
 ): Promise<{
   id: string;
   mp3Path: string;
@@ -231,6 +239,7 @@ export async function mergeAudioSegments(
     throw new Error('No audio segments provided to merge.');
   }
 
+  const bitrate: '128k' | '192k' = options?.audioQuality === 'standard' ? '128k' : '192k';
   await ensureAudioWorkspace();
   const id = `aud_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const jobDir = assertSafePath(path.join(AUDIO_BASE_DIR, `job_${id}`));
@@ -248,6 +257,7 @@ export async function mergeAudioSegments(
       await normalizeSpeechSegmentFile(rawIn, finalMp3Path, {
         rate: segments[0].rate,
         volumePct: segments[0].volumePct,
+        bitrate,
       });
     } else {
       const concatListLines: string[] = [];
@@ -265,12 +275,13 @@ export async function mergeAudioSegments(
         await normalizeSpeechSegmentFile(segPath, normSegPath, {
           rate: seg.rate,
           volumePct: seg.volumePct,
+          bitrate,
         });
         concatListLines.push(`file '${normSegPath.replace(/'/g, "'\\''")}'`);
 
         if (seg.pauseAfterMs >= 50 && i < segments.length - 1) {
           const silencePath = assertSafePath(path.join(jobDir, `sil_${String(i).padStart(4, '0')}.mp3`));
-          await createSilenceMp3File(seg.pauseAfterMs, silencePath);
+          await createSilenceMp3File(seg.pauseAfterMs, silencePath, bitrate);
           concatListLines.push(`file '${silencePath.replace(/'/g, "'\\''")}'`);
         }
       }
@@ -286,12 +297,12 @@ export async function mergeAudioSegments(
           '-safe', '0',
           '-i', listPath,
           '-c:a', 'libmp3lame',
-          '-b:a', '192k',
+          '-b:a', bitrate,
           '-ar', '44100',
           '-ac', '1',
           finalMp3Path,
         ],
-        { timeout: 60000 }
+        { timeout: 180000 }
       );
     }
 

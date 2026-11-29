@@ -2,28 +2,30 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AudioWaveform,
   FlaskConical,
+  Gauge,
   History,
   Home,
   Library,
-  Menu,
   Mic,
   Settings,
   Users,
-  X,
 } from 'lucide-react';
 import { AudioHistoryView } from './components/AudioHistoryView.tsx';
 import { HomeView, type NavSection } from './components/HomeView.tsx';
 import { MultiVoiceStudioView } from './components/MultiVoiceStudioView.tsx';
 import { PronunciationLabView } from './components/PronunciationLabView.tsx';
+import { ProviderUsageView } from './components/ProviderUsageView.tsx';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { TextToSpeechView } from './components/TextToSpeechView.tsx';
 import { VoiceLibraryView } from './components/VoiceLibraryView.tsx';
+import { PERMANENT_VOICE_PROFILES } from './shared/permanentVoices.ts';
 import {
   CHARACTER_COLORS,
   DEFAULT_GEMINI_CHARACTERS,
   DEFAULT_PRONUNCIATION_RULES,
   DEFAULT_STORY_CHARACTERS,
+  DEFAULT_STUDIO_SETTINGS,
   SAMPLE_MULTI_SCRIPT,
   getDeliveryPresetById,
 } from './shared/presets.ts';
@@ -38,6 +40,7 @@ import type {
   ProviderCapabilities,
   ProviderId,
   StoryCharacter,
+  StudioSettings,
   VoiceInfo,
 } from './shared/types.ts';
 import { deleteServerAudio, fetchHealth, fetchProviders, fetchVoices } from './utils/api.ts';
@@ -50,16 +53,43 @@ import {
 } from './utils/audioStorage.ts';
 
 const PRONUNCIATION_RULES_STORAGE_KEY = 'hv_studio_pronunciation_rules_v1';
+const STUDIO_SETTINGS_STORAGE_KEY = 'hv_studio_settings_v1';
 
-const NAV_ITEMS: Array<{ id: NavSection; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }> = [
+const PRIMARY_NAV_ITEMS: Array<{
+  id: NavSection;
+  label: string;
+  shortLabel: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
   { id: 'home', label: 'Home', shortLabel: 'Home', icon: Home },
-  { id: 'tts', label: 'Text to Speech', shortLabel: 'TTS', icon: Mic },
-  { id: 'multi', label: 'Multi Voice Studio', shortLabel: 'Multi', icon: Users },
-  { id: 'lab', label: 'Pronunciation Lab', shortLabel: 'Lab', icon: FlaskConical },
+  { id: 'tts', label: 'TTS Studio', shortLabel: 'TTS', icon: Mic },
+  { id: 'multi', label: 'Multi Character', shortLabel: 'Multi', icon: Users },
   { id: 'library', label: 'Voice Library', shortLabel: 'Voices', icon: Library },
-  { id: 'history', label: 'Audio History', shortLabel: 'History', icon: History },
   { id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings },
 ];
+
+const TOOL_NAV_ITEMS: Array<{
+  id: NavSection;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'providers', label: 'Providers & Usage', icon: Gauge },
+  { id: 'lab', label: 'Pronunciation Lab', icon: FlaskConical },
+  { id: 'history', label: 'Audio History', icon: History },
+];
+
+function loadInitialSettings(): StudioSettings {
+  try {
+    const raw = localStorage.getItem(STUDIO_SETTINGS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+      return { ...DEFAULT_STUDIO_SETTINGS, ...parsed };
+    }
+  } catch {
+    // Fallback
+  }
+  return DEFAULT_STUDIO_SETTINGS;
+}
 
 function buildInitialSegments(defaultPauseMs: number): DialogueSegment[] {
   const lines = SAMPLE_MULTI_SCRIPT.split('\n').filter((l) => l.trim().length > 0);
@@ -81,36 +111,48 @@ function buildInitialSegments(defaultPauseMs: number): DialogueSegment[] {
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('home');
-  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+
+  const [studioSettings, setStudioSettings] = useState<StudioSettings>(loadInitialSettings);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STUDIO_SETTINGS_STORAGE_KEY, JSON.stringify(studioSettings));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [studioSettings]);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [providers, setProviders] = useState<ProviderCapabilities[]>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
 
-  const [selectedProviderId, setSelectedProviderId] = useState<ProviderId>('edge-tts');
-  const [voicesByProvider, setVoicesByProvider] = useState<Partial<Record<ProviderId, VoiceInfo[]>>>({});
+  const [selectedProviderId, setSelectedProviderId] = useState<ProviderId>('smart-auto');
+  const [voicesByProvider, setVoicesByProvider] = useState<Partial<Record<ProviderId, VoiceInfo[]>>>({
+    'smart-auto': PERMANENT_VOICE_PROFILES,
+    'edge-tts': PERMANENT_VOICE_PROFILES,
+  });
   const [voicesLoading, setVoicesLoading] = useState(false);
   const [voicesError, setVoicesError] = useState<string | null>(null);
 
-  const [defaultPauseMs, setDefaultPauseMs] = useState(450);
-
-  // Single TTS state
+  // Single TTS state seeded from StudioSettings
   const [ttsTitle, setTtsTitle] = useState('Natural Hindi, Bengali & English Narration');
   const [ttsScript, setTtsScript] = useState(
     'आज मैं तुम्हें एक बहुत ही मजेदार कहानी सुनाने वाला हूँ। এবার বাংলাতেও শুনুন — আজ আমি তোমাদের একটা খুব মজার গল্প শোনাতে চলেছি।\n\nToday, I am going to tell you a very interesting story.'
   );
   const [ttsVoiceId, setTtsVoiceId] = useState('hi-IN-MadhurNeural');
-  const [ttsLanguagePref, setTtsLanguagePref] = useState<LanguagePreference>('auto');
+  const [ttsLanguagePref, setTtsLanguagePref] = useState<LanguagePreference>(
+    () => studioSettings.defaultLanguage
+  );
   const [ttsProsody, setTtsProsody] = useState<ProsodySettings>(() => {
-    const p = getDeliveryPresetById('natural-conversation');
+    const p = getDeliveryPresetById(studioSettings.defaultPresetId);
     return {
-      rate: 1.0,
-      pitchHz: 0,
+      rate: studioSettings.defaultSpeed,
+      pitchHz: studioSettings.defaultPitchHz,
       volumePct: 100,
-      pauseMs: p.pauseMs,
+      pauseMs: studioSettings.defaultPauseMs ?? p.pauseMs,
       presetId: p.id,
-      naturalness: 'conversational',
-      breathingPauses: true,
+      naturalness: studioSettings.defaultNaturalness,
+      breathingPauses: studioSettings.breathingPauses,
       stylePrompt: p.geminiStylePrompt,
     };
   });
@@ -118,14 +160,16 @@ export default function App() {
   // Multi-Character state
   const [characters, setCharacters] = useState<StoryCharacter[]>(DEFAULT_STORY_CHARACTERS);
   const [multiRawScript, setMultiRawScript] = useState(SAMPLE_MULTI_SCRIPT);
-  const [multiSegments, setMultiSegments] = useState<DialogueSegment[]>(() => buildInitialSegments(450));
+  const [multiSegments, setMultiSegments] = useState<DialogueSegment[]>(() =>
+    buildInitialSegments(studioSettings.defaultPauseMs)
+  );
   const [storyTitle, setStoryTitle] = useState('Multilingual Jungle Story');
-  const [globalPauseMs, setGlobalPauseMs] = useState(450);
+  const [globalPauseMs, setGlobalPauseMs] = useState(studioSettings.defaultPauseMs);
 
   // Active Audio Studio track + Session History + Custom Pronunciation Dictionary
   const [activeAudio, setActiveAudio] = useState<GeneratedAudioResult | null>(null);
   const [activeBlob, setActiveBlob] = useState<Blob | undefined>(undefined);
-  const [customFileName, setCustomFileName] = useState('human-voice-studio');
+  const [customFileName, setCustomFileName] = useState(studioSettings.defaultFilePrefix);
   const [historyEntries, setHistoryEntries] = useState<HistoryAudioEntry[]>([]);
   const [pronunciationRules, setPronunciationRules] = useState<PronunciationRule[]>(() => {
     try {
@@ -148,6 +192,36 @@ export default function App() {
     }
   }, [pronunciationRules]);
 
+  const handleUpdateSettings = useCallback((patch: Partial<StudioSettings>) => {
+    setStudioSettings((prev) => {
+      const next = { ...prev, ...patch };
+      if (patch.defaultPauseMs !== undefined) {
+        setGlobalPauseMs(patch.defaultPauseMs);
+      }
+      if (patch.defaultFilePrefix !== undefined) {
+        setCustomFileName(patch.defaultFilePrefix);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleApplyDefaultsToStudio = useCallback(() => {
+    const preset = getDeliveryPresetById(studioSettings.defaultPresetId);
+    setTtsLanguagePref(studioSettings.defaultLanguage);
+    setTtsProsody((prev) => ({
+      ...prev,
+      rate: studioSettings.defaultSpeed,
+      pitchHz: studioSettings.defaultPitchHz,
+      presetId: preset.id,
+      naturalness: studioSettings.defaultNaturalness,
+      breathingPauses: studioSettings.breathingPauses,
+      pauseMs: studioSettings.defaultPauseMs,
+      stylePrompt: preset.geminiStylePrompt,
+    }));
+    setGlobalPauseMs(studioSettings.defaultPauseMs);
+    setCustomFileName(studioSettings.defaultFilePrefix);
+  }, [studioSettings]);
+
   const loadVoicesForProvider = useCallback(async (providerId: ProviderId, force = false) => {
     setVoicesLoading(true);
     setVoicesError(null);
@@ -158,6 +232,10 @@ export default function App() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to fetch voices.';
       setVoicesError(msg);
+      if (providerId === 'edge-tts') {
+        setVoicesByProvider((prev) => ({ ...prev, 'edge-tts': PERMANENT_VOICE_PROFILES }));
+        return PERMANENT_VOICE_PROFILES;
+      }
       if (force) {
         setVoicesByProvider((prev) => ({ ...prev, [providerId]: [] }));
       }
@@ -185,32 +263,19 @@ export default function App() {
 
   useEffect(() => {
     void (async () => {
-      const list = await loadHealth();
-      const preferredOrder: ProviderId[] = ['gemini-tts', 'edge-tts'];
-      const firstReady =
-        preferredOrder
-          .map((id) => list.find((p) => p.id === id))
-          .find((p) => p && p.configured && p.available) ??
-        list.find((p) => p.id === 'edge-tts');
-
-      const initialId: ProviderId = firstReady?.id ?? 'edge-tts';
+      await loadHealth();
+      const initialId: ProviderId = 'smart-auto';
       setSelectedProviderId(initialId);
 
-      if (initialId === 'gemini-tts') {
-        setCharacters(DEFAULT_GEMINI_CHARACTERS);
-      }
+      const [initialVoices] = await Promise.all([
+        loadVoicesForProvider(initialId),
+        loadVoicesForProvider('edge-tts'),
+      ]);
 
-      const initialVoices = await loadVoicesForProvider(initialId);
       if (initialVoices.length > 0) {
         const defaultVoice =
-          initialId === 'edge-tts'
-            ? initialVoices.find((v) => v.id === 'hi-IN-MadhurNeural')?.id ?? initialVoices[0].id
-            : initialVoices[0].id;
+          initialVoices.find((v) => v.id === 'hi-IN-MadhurNeural')?.id ?? initialVoices[0].id;
         setTtsVoiceId(defaultVoice);
-      }
-      const cap = list.find((p) => p.id === initialId);
-      if (cap?.models?.[0]) {
-        setTtsProsody((p) => ({ ...p, modelId: cap.models[0].id }));
       }
     })();
 
@@ -235,7 +300,7 @@ export default function App() {
 
       if (loaded.length > 0) {
         const preferred =
-          nextProviderId === 'edge-tts'
+          nextProviderId === 'edge-tts' || nextProviderId === 'smart-auto'
             ? loaded.find((v) => v.id === 'hi-IN-MadhurNeural')?.id ?? loaded[0].id
             : loaded[0].id;
         setTtsVoiceId(preferred);
@@ -317,10 +382,10 @@ export default function App() {
       language: lang,
       gender: voice.gender === 'Female' ? 'Female' : 'Male',
       voiceId: voice.id,
-      speed: 1.0,
-      pitchHz: 0,
+      speed: studioSettings.defaultSpeed,
+      pitchHz: studioSettings.defaultPitchHz,
       volumePct: 100,
-      styleId: 'natural-conversation',
+      styleId: studioSettings.defaultPresetId,
       colorHex: CHARACTER_COLORS[characters.length % CHARACTER_COLORS.length],
       usePronunciationDict: true,
     };
@@ -328,7 +393,8 @@ export default function App() {
     setActiveNav('multi');
   };
 
-  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeNav) ?? NAV_ITEMS[0];
+  const allNavMeta = [...PRIMARY_NAV_ITEMS, ...TOOL_NAV_ITEMS];
+  const activeNavMeta = allNavMeta.find((n) => n.id === activeNav) ?? PRIMARY_NAV_ITEMS[0];
   const geminiReady = Boolean(providers.find((p) => p.id === 'gemini-tts' && p.configured && p.available));
 
   return (
@@ -345,7 +411,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1" aria-label="Studio Navigation">
-          {NAV_ITEMS.map((item) => {
+          {PRIMARY_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeNav === item.id;
             return (
@@ -353,33 +419,53 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveNav(item.id)}
-                className={`w-full flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors min-h-[42px] whitespace-nowrap cursor-pointer ${
+                className={`w-full flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors min-h-[44px] whitespace-nowrap cursor-pointer ${
                   isActive
                     ? 'bg-indigo-600/20 text-white border border-indigo-500/40'
                     : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100 border border-transparent'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-indigo-400' : 'text-slate-400'}`} />
+                <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-violet-400' : 'text-slate-400'}`} />
                 <span className="truncate">{item.label}</span>
-                {item.id === 'history' && historyEntries.length > 0 && (
-                  <span className="ml-auto text-xs font-mono-num text-slate-400">
-                    {historyEntries.length}
-                  </span>
-                )}
               </button>
             );
           })}
+
+          <div className="pt-3 mt-3 border-t border-slate-800/70 space-y-1">
+            {TOOL_NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeNav === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveNav(item.id)}
+                  className={`w-full flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-xs font-medium transition-colors min-h-[40px] whitespace-nowrap cursor-pointer ${
+                    isActive
+                      ? 'bg-indigo-600/20 text-white border border-indigo-500/40'
+                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100 border border-transparent'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-violet-400' : 'text-slate-400'}`} />
+                  <span className="truncate">{item.label}</span>
+                  {item.id === 'history' && historyEntries.length > 0 && (
+                    <span className="ml-auto text-xs font-mono-num text-slate-400">
+                      {historyEntries.length}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </nav>
 
         <div className="p-4 border-t border-slate-800/80 space-y-3">
-          <div className="text-xs text-slate-400 space-y-1">
+          <div className="text-xs text-slate-400 space-y-0.5">
             <div className="font-medium text-slate-300">
-              {providers.find((p) => p.id === selectedProviderId)?.shortName ?? 'Zero Budget TTS'}
+              {providers.find((p) => p.id === selectedProviderId)?.shortName ?? 'Cloud Neural TTS'}
             </div>
             <div>
-              {geminiReady
-                ? 'Gemini Neural TTS + Edge Fallback ready'
-                : 'Edge Neural TTS (Free Fallback) ready'}
+              {geminiReady ? 'Gemini AI + 10 Permanent Voices' : '10 Permanent Voices Ready'}
             </div>
           </div>
           <PWAInstallButton />
@@ -388,7 +474,7 @@ export default function App() {
 
       {/* Main Column */}
       <div className="flex-1 md:pl-60 flex flex-col min-h-screen">
-        {/* Top Header Bar */}
+        {/* Top Header Bar (50px mobile <= 15% sticky budget with 56px bottom nav) */}
         <header className="sticky top-0 z-30 h-[50px] md:h-16 border-b border-slate-800/80 bg-[#090B12]/90 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="md:hidden w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shrink-0">
@@ -402,16 +488,25 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveNav('providers')}
+              aria-label="Open Providers and Usage Dashboard"
+              className="md:hidden inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-indigo-200 min-h-[34px] cursor-pointer"
+            >
+              <Gauge className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Usage</span>
+            </button>
             <div className="md:hidden">
               <PWAInstallButton compact />
             </div>
             <button
               type="button"
-              onClick={() => setActiveNav(activeNav === 'tts' ? 'multi' : 'tts')}
-              className="hidden sm:inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition-colors whitespace-nowrap shrink-0 min-h-[38px] cursor-pointer"
+              onClick={() => setActiveNav(activeNav === 'multi' ? 'tts' : 'multi')}
+              className="hidden sm:inline-flex items-center justify-center rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2 text-xs font-semibold text-white hover:from-indigo-500 hover:to-violet-500 transition-colors whitespace-nowrap shrink-0 min-h-[38px] cursor-pointer"
             >
-              {activeNav === 'tts' ? 'Open Multi Voice' : 'New Voiceover'}
+              {activeNav === 'multi' ? 'Open TTS Studio' : 'Create New Story'}
             </button>
           </div>
         </header>
@@ -422,7 +517,20 @@ export default function App() {
             <HomeView
               health={health}
               providers={providers}
+              recentEntries={historyEntries}
               onNavigate={setActiveNav}
+              onCreateNewStory={() => {
+                setMultiRawScript('');
+                setMultiSegments([]);
+                setStoryTitle('New AI Story');
+                setActiveNav('multi');
+              }}
+              onSelectHistoryEntry={(entry) => {
+                setActiveAudio(entry.result);
+                setActiveBlob(entry.mp3Blob);
+                setCustomFileName(entry.customFileName);
+                setActiveNav(entry.result.mode === 'multi' ? 'multi' : 'tts');
+              }}
               onLoadTTSTemplate={(title, text, voiceId, presetId, langPref) => {
                 setTtsTitle(title);
                 setTtsScript(text);
@@ -466,9 +574,12 @@ export default function App() {
               setLanguagePref={setTtsLanguagePref}
               prosody={ttsProsody}
               setProsody={setTtsProsody}
+              audioQuality={studioSettings.defaultAudioQuality}
+              defaultFilePrefix={studioSettings.defaultFilePrefix}
               pronunciationRules={pronunciationRules}
               onOpenPronunciationLab={() => setActiveNav('lab')}
               onOpenSettings={() => setActiveNav('settings')}
+              onOpenProviders={() => setActiveNav('providers')}
               activeAudio={activeAudio}
               activeBlob={activeBlob}
               customFileName={customFileName}
@@ -492,6 +603,7 @@ export default function App() {
               setStoryTitle={setStoryTitle}
               globalPauseMs={globalPauseMs}
               setGlobalPauseMs={setGlobalPauseMs}
+              audioQuality={studioSettings.defaultAudioQuality}
               pronunciationRules={pronunciationRules}
               activeAudio={activeAudio}
               activeBlob={activeBlob}
@@ -529,8 +641,14 @@ export default function App() {
               loading={voicesLoading}
               error={voicesError}
               onRefresh={() => void loadVoicesForProvider(selectedProviderId, true)}
-              onUseInTTS={(voiceId) => {
-                setTtsVoiceId(voiceId);
+              onUseInTTS={(voiceId, providerId) => {
+                if (providerId && providerId !== selectedProviderId) {
+                  void handleSelectProvider(providerId).then(() => {
+                    setTtsVoiceId(voiceId);
+                  });
+                } else {
+                  setTtsVoiceId(voiceId);
+                }
                 setActiveNav('tts');
               }}
               onAddToMultiCast={handleAddVoiceToMultiCast}
@@ -553,126 +671,55 @@ export default function App() {
             />
           )}
 
+          {activeNav === 'providers' && (
+            <ProviderUsageView
+              selectedProviderId={selectedProviderId}
+              onSelectProvider={(id) => void handleSelectProvider(id)}
+              onOpenTTS={() => setActiveNav('tts')}
+            />
+          )}
+
           {activeNav === 'settings' && (
             <SettingsView
+              settings={studioSettings}
+              onUpdateSettings={handleUpdateSettings}
+              onApplyDefaultsToStudio={handleApplyDefaultsToStudio}
+              onOpenPronunciationLab={() => setActiveNav('lab')}
+              onOpenProviders={() => setActiveNav('providers')}
               health={health}
               providers={providers}
               checkingHealth={checkingHealth}
               onRefreshHealth={() => void loadHealth()}
-              defaultPauseMs={defaultPauseMs}
-              setDefaultPauseMs={(v) => {
-                setDefaultPauseMs(v);
-                setGlobalPauseMs(v);
-              }}
             />
           )}
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Thumb Navigation Bar */}
+      {/* Mobile Fixed Bottom Thumb Navigation Bar (Exact 5 Sections) */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-800/90 bg-[#0C0F1A]/95 backdrop-blur-md pb-safe"
       >
         <div className="grid grid-cols-5 h-[56px]">
-          {[
-            { id: 'home' as const, label: 'Home', icon: Home },
-            { id: 'tts' as const, label: 'TTS', icon: Mic },
-            { id: 'multi' as const, label: 'Multi', icon: Users },
-            { id: 'library' as const, label: 'Voices', icon: Library },
-          ].map((tab) => {
+          {PRIMARY_NAV_ITEMS.map((tab) => {
             const Icon = tab.icon;
             const active = activeNav === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => {
-                  setMobileMoreOpen(false);
-                  setActiveNav(tab.id);
-                }}
+                onClick={() => setActiveNav(tab.id)}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer ${
-                  active ? 'text-indigo-400' : 'text-slate-400'
+                  active ? 'text-violet-400' : 'text-slate-400'
                 }`}
               >
                 <Icon className="w-5 h-5" />
-                <span className="text-[10px] font-medium tracking-tight">{tab.label}</span>
+                <span className="text-[10px] font-medium tracking-tight">{tab.shortLabel}</span>
               </button>
             );
           })}
-
-          <button
-            type="button"
-            onClick={() => setMobileMoreOpen((o) => !o)}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer ${
-              activeNav === 'lab' || activeNav === 'history' || activeNav === 'settings' || mobileMoreOpen
-                ? 'text-indigo-400'
-                : 'text-slate-400'
-            }`}
-          >
-            {mobileMoreOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-            <span className="text-[10px] font-medium tracking-tight">More</span>
-          </button>
         </div>
       </nav>
-
-      {/* Mobile Bottom Sheet for Pronunciation Lab, Audio History & Settings */}
-      {mobileMoreOpen && (
-        <div
-          className="md:hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end"
-          onClick={() => setMobileMoreOpen(false)}
-        >
-          <div
-            className="w-full rounded-t-3xl border-t border-slate-800 bg-[#111524] p-5 pb-8 space-y-2"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="w-10 h-1.5 rounded-full bg-slate-700 mx-auto mb-3" />
-            <button
-              type="button"
-              onClick={() => {
-                setActiveNav('lab');
-                setMobileMoreOpen(false);
-              }}
-              className="w-full flex items-center justify-between rounded-xl px-4 py-3.5 text-sm font-medium text-slate-100 bg-[#0B0E18] border border-slate-800 min-h-[48px] cursor-pointer"
-            >
-              <span className="flex items-center gap-3">
-                <FlaskConical className="w-4 h-4 text-indigo-400" />
-                <span>Pronunciation Lab &amp; Dictionary</span>
-              </span>
-              <span className="font-mono-num text-xs text-slate-400">
-                {pronunciationRules.filter((r) => r.enabled).length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setActiveNav('history');
-                setMobileMoreOpen(false);
-              }}
-              className="w-full flex items-center justify-between rounded-xl px-4 py-3.5 text-sm font-medium text-slate-100 bg-[#0B0E18] border border-slate-800 min-h-[48px] cursor-pointer"
-            >
-              <span className="flex items-center gap-3">
-                <History className="w-4 h-4 text-indigo-400" />
-                <span>Audio History</span>
-              </span>
-              <span className="font-mono-num text-xs text-slate-400">{historyEntries.length}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setActiveNav('settings');
-                setMobileMoreOpen(false);
-              }}
-              className="w-full flex items-center gap-3 rounded-xl px-4 py-3.5 text-sm font-medium text-slate-100 bg-[#0B0E18] border border-slate-800 min-h-[48px] cursor-pointer"
-            >
-              <Settings className="w-4 h-4 text-violet-400" />
-              <span>Settings, Quota &amp; Diagnostics</span>
-            </button>
-          </div>
-        </div>
-      )}
 
       <OfflineIndicator />
     </div>

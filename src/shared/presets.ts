@@ -1,4 +1,17 @@
-import type { DeliveryPreset, PronunciationRule, StoryCharacter } from './types.ts';
+import type { DeliveryPreset, PronunciationRule, StoryCharacter, StudioSettings } from './types.ts';
+
+export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
+  defaultLanguage: 'auto',
+  defaultSpeed: 1.0,
+  defaultPitchHz: 0,
+  defaultPresetId: 'natural-conversation',
+  defaultNaturalness: 'conversational',
+  breathingPauses: true,
+  defaultAudioQuality: 'high',
+  defaultExportFormat: 'mp3',
+  defaultFilePrefix: 'human-voice-studio',
+  defaultPauseMs: 420,
+};
 
 export const DELIVERY_PRESETS: DeliveryPreset[] = [
   {

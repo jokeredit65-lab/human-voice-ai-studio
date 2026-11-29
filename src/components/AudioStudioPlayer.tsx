@@ -296,6 +296,16 @@ export const AudioStudioPlayer: React.FC<AudioStudioPlayerProps> = ({
         <div className="min-w-0">
           <h3 className="text-base font-semibold text-white font-display truncate">{audio.title}</h3>
           <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <span className="text-indigo-300 font-medium">
+              Engine: {audio.providerLabel || audio.providerId}
+            </span>
+            {audio.fallbackUsed && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-amber-300">Auto-Fallback</span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
             <span>{audio.voiceSummary}</span>
             <span aria-hidden="true">·</span>
             <span>{audio.detectedLanguage}</span>
