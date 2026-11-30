@@ -17,6 +17,7 @@ import {
 } from '../services/usageManager.ts';
 import { cartesiaProvider } from './cartesiaProvider.ts';
 import { edgeTtsProvider } from './edgeTtsProvider.ts';
+import { elevenLabsProvider } from './elevenLabsProvider.ts';
 import { geminiTtsProvider } from './geminiTtsProvider.ts';
 import { maya2Provider } from './maya2Provider.ts';
 import { getActiveMithiVariant, mithiProvider } from './mithiProvider.ts';
@@ -28,6 +29,7 @@ const CONCRETE_PROVIDERS: Record<ConcreteProviderId, TTSProvider> = {
   'mithi-flash': mithiProvider,
   'gemini-tts': geminiTtsProvider,
   'edge-tts': edgeTtsProvider,
+  'elevenlabs': elevenLabsProvider,
 };
 
 export const ORDERED_PROVIDER_IDS: ConcreteProviderId[] = SMART_PRIORITY_ORDER;
@@ -38,7 +40,8 @@ export function isValidConcreteProviderId(raw: unknown): raw is ConcreteProvider
     raw === 'maya2-native' ||
     raw === 'mithi-flash' ||
     raw === 'gemini-tts' ||
-    raw === 'edge-tts'
+    raw === 'edge-tts' ||
+    raw === 'elevenlabs'
   );
 }
 
