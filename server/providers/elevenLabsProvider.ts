@@ -3,7 +3,7 @@ import type { ProviderSynthesisOptions, ProviderSynthesisResult, TTSProvider } f
 const BASE='https://api.elevenlabs.io/v1';
 const MODELS:ProviderModelInfo[]=[{id:'eleven_multilingual_v2',name:'Eleven Multilingual v2',description:'Multilingual synthesis for Hindi, Bengali and English.',supportedLanguages:['hi','bn','en','ur','ta','te','mr','gu'],supportsStyle:true,supportsSpeakerBoost:true,supportsEmotion:true,supportsSpeed:true,supportsPitch:false}];
 const key=()=>process.env.ELEVENLABS_API_KEY?.trim()||'';
-const gender=(labels:Record<string,string>={},description=''):'Male'|'Female'|'Neutral'=>{const g=(labels.gender||description.match(/gender:\\s*(male|female)/i)?.[1]||'').toLowerCase();return g==='male'?'Male':g==='female'?'Female':'Neutral';};
+const gender=(labels:Record<string,string>={},description=''):'Male'|'Female'|'Neutral'=>{const g=(labels.gender||description.match(/gender:\s*(male|female)/i)?.[1]||'').toLowerCase();return g==='male'?'Male':g==='female'?'Female':'Neutral';};
 const locale=(labels:Record<string,string>={}):string=>{const l=(labels.language||'').toLowerCase();return l==='hindi'||l==='hi'?'hi-IN':l==='bengali'||l==='bn'?'bn-IN':l==='english'||l==='en'?'en-US':'multilingual';};
 export class ElevenLabsProvider implements TTSProvider{
  readonly id='elevenlabs' as const; readonly name='ElevenLabs Voice Cloning & TTS'; readonly description='Instant voice cloning and multilingual speech synthesis using your ElevenLabs account.'; readonly maxChunkChars=4500;
