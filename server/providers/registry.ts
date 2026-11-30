@@ -32,7 +32,7 @@ const CONCRETE_PROVIDERS: Record<ConcreteProviderId, TTSProvider> = {
   'elevenlabs': elevenLabsProvider,
 };
 
-export const ORDERED_PROVIDER_IDS: ConcreteProviderId[] = SMART_PRIORITY_ORDER;
+export const ORDERED_PROVIDER_IDS: ConcreteProviderId[] = [...SMART_PRIORITY_ORDER, 'elevenlabs'];
 
 export function isValidConcreteProviderId(raw: unknown): raw is ConcreteProviderId {
   return (
