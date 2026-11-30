@@ -19,6 +19,7 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButto
 import { SettingsView } from './components/SettingsView.tsx';
 import { TextToSpeechView } from './components/TextToSpeechView.tsx';
 import { VoiceLibraryView } from './components/VoiceLibraryView.tsx';
+import { VoiceCloneView } from './components/VoiceCloneView.tsx';
 import { PERMANENT_VOICE_PROFILES } from './shared/permanentVoices.ts';
 import {
   CHARACTER_COLORS,
@@ -65,6 +66,7 @@ const PRIMARY_NAV_ITEMS: Array<{
   { id: 'tts', label: 'TTS Studio', shortLabel: 'TTS', icon: Mic },
   { id: 'multi', label: 'Multi Character', shortLabel: 'Multi', icon: Users },
   { id: 'library', label: 'Voice Library', shortLabel: 'Voices', icon: Library },
+  { id: 'clone', label: 'Voice Cloning', shortLabel: 'Clone', icon: Mic },
   { id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings },
 ];
 
@@ -629,6 +631,13 @@ export default function App() {
                 setTtsLanguagePref(locale);
                 setActiveNav('tts');
               }}
+            />
+          )}
+
+          {activeNav === 'clone' && (
+            <VoiceCloneView
+              onRefreshVoices={() => void loadVoicesForProvider('elevenlabs', true)}
+              onOpenVoiceLibrary={() => setActiveNav('library')}
             />
           )}
 
