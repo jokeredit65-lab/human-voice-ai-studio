@@ -3,7 +3,8 @@ export type ConcreteProviderId =
   | 'maya2-native'
   | 'mithi-flash'
   | 'gemini-tts'
-  | 'edge-tts';
+  | 'edge-tts'
+  | 'elevenlabs';
 
 export type ProviderId = 'smart-auto' | ConcreteProviderId;
 
