@@ -1,9 +1,28 @@
 import {Router} from 'express';
 import type {Request,Response} from 'express';
+import multer from 'multer';
 import {elevenLabsProvider} from '../providers/elevenLabsProvider.ts';
 export const voiceCloneRouter=Router();
 const BASE='https://api.elevenlabs.io/v1';
+const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:50*1024*1024,files:8}});
 function apiKey(res:Response):string|null{const k=process.env.ELEVENLABS_API_KEY?.trim();if(!k){res.status(503).json({error:'Voice cloning is not configured. Add ELEVENLABS_API_KEY in Render Environment.'});return null;}return k;}
 voiceCloneRouter.get('/voice-clones',async(_req,res)=>{try{res.json({configured:elevenLabsProvider.isConfigured(),voices:await elevenLabsProvider.listVoices()});}catch(e){res.status(502).json({error:e instanceof Error?e.message:'Could not load voice profiles.'});}});
-voiceCloneRouter.post('/voice-clones',async(req:Request,res:Response)=>{const k=apiKey(res);if(!k)return;try{const form=await new Request('http://localhost/upload',{method:'POST',headers:req.headers as HeadersInit,body:req as any,duplex:'half'} as RequestInit & {duplex:'half'}).formData();const name=String(form.get('name')||'').trim().slice(0,80);const consent=form.get('consent')==='true';const files=form.getAll('files').filter((v):v is File=>typeof v!=='string');if(!name){res.status(400).json({error:'Give this voice a name.'});return;}if(!consent){res.status(400).json({error:'Confirm you have permission to clone this speaker.'});return;}if(!files.length||files.length>8){res.status(400).json({error:'Upload between 1 and 8 audio samples.'});return;}if(files.reduce((n,f)=>n+f.size,0)>50*1024*1024){res.status(413).json({error:'Combined samples must be under 50 MB.'});return;}const out=new FormData();out.append('name',name);out.append('description','Authorized voice profile for creative production.');for(const f of files)out.append('files',new Blob([await f.arrayBuffer()],{type:f.type||'audio/mpeg'}),f.name||'voice-sample.mp3');const r=await fetch(`${BASE}/voices/add`,{method:'POST',headers:{'xi-api-key':k},body:out});const d=await r.json().catch(()=>({})) as Record<string,unknown>;if(!r.ok){res.status(r.status).json({error:String((d.detail as any)?.message||d.message||'ElevenLabs could not create this voice.')});return;}res.status(201).json(d);}catch(e){res.status(400).json({error:e instanceof Error?e.message:'Could not process uploaded audio.'});}});
+voiceCloneRouter.post('/voice-clones',upload.array('files',8),async(req:Request,res:Response)=>{
+ const k=apiKey(res);if(!k)return;
+ try{
+  const name=String(req.body?.name||'').trim().slice(0,80);
+  const consent=req.body?.consent==='true';
+  const files=(req.files||[]) as Express.Multer.File[];
+  if(!name){res.status(400).json({error:'Give this voice a name.'});return;}
+  if(!consent){res.status(400).json({error:'Confirm you have permission to clone this speaker.'});return;}
+  if(!files.length){res.status(400).json({error:'Upload at least one audio sample.'});return;}
+  const total=files.reduce((n,f)=>n+f.size,0);if(total>50*1024*1024){res.status(413).json({error:'Combined samples must be under 50 MB.'});return;}
+  const form=new FormData();form.append('name',name);form.append('description','Authorized voice profile for creative production.');
+  for(const f of files)form.append('files',new Blob([f.buffer],{type:f.mimetype||'audio/mpeg'}),f.originalname||'voice-sample.mp3');
+  const upstream=await fetch(`${BASE}/voices/add`,{method:'POST',headers:{'xi-api-key':k},body:form});
+  const data=await upstream.json().catch(()=>({})) as Record<string,unknown>;
+  if(!upstream.ok){res.status(upstream.status).json({error:String((data.detail as any)?.message||data.message||'ElevenLabs could not create this voice.')});return;}
+  res.status(201).json(data);
+ }catch(e){res.status(400).json({error:e instanceof Error?e.message:'Could not process uploaded audio.'});}
+});
 voiceCloneRouter.delete('/voice-clones/:voiceId',async(req,res)=>{const k=apiKey(res);if(!k)return;try{const r=await fetch(`${BASE}/voices/${encodeURIComponent(req.params.voiceId)}`,{method:'DELETE',headers:{'xi-api-key':k}});if(!r.ok){res.status(r.status).json({error:`ElevenLabs delete failed (${r.status}).`});return;}res.json({success:true});}catch(e){res.status(502).json({error:e instanceof Error?e.message:'Could not delete voice.'});}});
