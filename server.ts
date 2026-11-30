@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanupExpiredAudio, ensureAudioWorkspace } from './server/audio/processor.ts';
 import { ttsRouter } from './server/routes/ttsRoutes.ts';
+import { voiceCloneRouter } from './server/routes/voiceCloneRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -37,6 +38,7 @@ async function startServer() {
     });
   });
 
+  app.use('/api', voiceCloneRouter);
   app.use('/api', ttsRouter);
 
   if (!isProd) {
