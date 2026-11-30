@@ -709,7 +709,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-800/90 bg-[#0C0F1A]/95 backdrop-blur-md pb-safe"
       >
-        <div className="grid grid-cols-5 h-[56px]">
+        <div className="grid grid-cols-6 h-[56px]">
           {PRIMARY_NAV_ITEMS.map((tab) => {
             const Icon = tab.icon;
             const active = activeNav === tab.id;
