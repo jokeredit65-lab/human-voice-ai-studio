@@ -17,7 +17,7 @@ voiceCloneRouter.post('/voice-clones',upload.array('files',8),async(req:Request,
   if(!consent){res.status(400).json({error:'Confirm you have permission to clone this speaker.'});return;}
   if(!files.length){res.status(400).json({error:'Upload at least one audio sample.'});return;}
   const total=files.reduce((n,f)=>n+f.size,0);if(total>50*1024*1024){res.status(413).json({error:'Combined samples must be under 50 MB.'});return;}
-  const form=new FormData();form.append('name',name);form.append('description','Authorized voice profile for creative production.');
+  const form=new FormData();form.append('name',name);form.append('description',`Authorized voice profile for creative production. Gender: ${req.body?.gender==='Female'?'Female':'Male'}.`);
   for(const f of files)form.append('files',new Blob([f.buffer],{type:f.mimetype||'audio/mpeg'}),f.originalname||'voice-sample.mp3');
   const upstream=await fetch(`${BASE}/voices/add`,{method:'POST',headers:{'xi-api-key':k},body:form});
   const data=await upstream.json().catch(()=>({})) as Record<string,unknown>;
