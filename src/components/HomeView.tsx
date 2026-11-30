@@ -18,7 +18,7 @@ import { SAMPLE_BENGALI_TTS, SAMPLE_MULTILINGUAL_TTS } from '../shared/presets.t
 import type { HealthResponse, ProviderCapabilities } from '../shared/types.ts';
 import type { HistoryAudioEntry } from '../utils/audioStorage.ts';
 
-export type NavSection = 'home' | 'tts' | 'multi' | 'lab' | 'library' | 'history' | 'providers' | 'settings';
+export type NavSection = 'home' | 'tts' | 'multi' | 'lab' | 'library' | 'history' | 'providers' | 'settings' | 'clone';
 
 interface HomeViewProps {
   health: HealthResponse | null;
